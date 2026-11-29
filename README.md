@@ -1,6 +1,6 @@
 # GBA vs 3DBAG building-height pipeline (Amsterdam + Utrecht)
 
-This repository contains an end-to-end, reproducible pipeline that builds per-building
+This repository contains an end-to-end, reproducible pipeline that builds per-feature
 height/area layers for **3DBAG** and the **Global Building Atlas (GBA)**, then compares them.
 
 Repository outputs are generated from scratch and can be written directly to Google Drive
@@ -11,9 +11,9 @@ Repository outputs are generated from scratch and can be written directly to Goo
 For both study cities (Amsterdam and Utrecht):
 
 - `raw/3DBAG_Amsterdam_Utrecht_lod12_clean.geojson`
-  - one polygon per 3DBAG building
-  - `height_m`: 3DBAG LoD1.2 site height = `z_roof - z_base` (roof is the flat top of the LoD1.2 model)
-  - `area_m2`: `b3_opp_grond` (area shown by the 3DBAG viewer)
+  - one polygon per 3DBAG **BuildingPart** from the `BAG3D:lod12` WFS
+  - `height_m`: 3D LoD1.2 site height = `z_roof - z_base`; WFS 70th-percentile height is the fallback where 3D is unavailable
+  - `area_m2`: BuildingPart footprint area; `orig_area_m2`: WFS `b3_opp_grond` gross ground area
   - `height_nap_m`, `site_ground_nap_m`, `orig_*`, `city`
 - `raw/GBA_Amsterdam_Utrecht_lod12_clean.geojson`
   - the GBA footprint with its matched 3DBAG site height/area in `height_m` / `area_m2`
