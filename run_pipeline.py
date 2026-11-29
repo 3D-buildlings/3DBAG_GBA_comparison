@@ -1,12 +1,14 @@
 ﻿#!/usr/bin/env python3
 """Reproduce the GBA vs 3DBAG (Amsterdam + Utrecht) deliverables.
 
-The pipeline:
-1. downloads the pinned 3DBAG LoD1.2 CityJSON tiles,
-2. extracts per-building 3DBAG site height (z_roof - z_base) and b3_opp_grond,
-3. fetches the GBA LoD1 footprints and heights (or reads a local GBA file),
-4. builds the GBA / 3DBAG clean and raw GeoJSON deliverables,
-5. runs the GBA vs 3DBAG comparison and writes all summary files and zips.
+The pipeline automatically chooses Local Input Mode or Online Mode:
+1. in Online Mode, downloads all 3DBAG BuildingParts from the BAG3D:lod12 WFS,
+   joins 3D LoD1.2 heights from the pinned CityJSON tiles, and fetches the GBA
+   LoD1 footprints from the viewer WFS;
+2. in Local Input Mode, reads and validates both datasets from local files;
+3. builds the GBA / 3DBAG clean and raw GeoJSON deliverables;
+4. runs the GBA vs 3DBAG comparison and writes all summary files and zips;
+5. runs the density-stratified low/medium/high accuracy analysis.
 
 All outputs are written under --out (for Colab, point this to Google Drive).
 """
@@ -21,6 +23,7 @@ import math
 import os
 import sys
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -38,6 +41,12 @@ from shapely.ops import unary_union
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import pipeline_lib as p  # noqa: E402
+import input_sources as inputs  # noqa: E402
+from density_analysis import (  # noqa: E402
+    GRID_SIZES_M,
+    PRIMARY_GRID_SIZE_M,
+    run_density_analysis,
+)
 
 CITIES = {
     "amsterdam": (4.728, 52.278, 5.079, 52.431),
@@ -384,6 +393,313 @@ def build_3dbag_layers(gdf: gpd.GeoDataFrame, out_raw: Path):
     return clean, ref, site_map
 
 
+WFS_URL = "https://data.3dbag.nl/api/BAG3D/wfs"
+WFS_LAYER = "BAG3D:lod12"
+WFS_TILE_M = 1000.0
+WFS_MIN_TILE_M = 250.0
+WFS_COUNT = 10000
+WFS_PROPERTIES = ",".join(
+    [
+        "identificatie",
+        "b3_pand_deel_id",
+        "b3_dd_id",
+        "b3_h_50p",
+        "b3_h_70p",
+        "b3_h_max",
+        "b3_h_min",
+        "b3_h_maaiveld",
+        "b3_opp_grond",
+        "b3_opp_dak_plat",
+        "b3_opp_dak_schuin",
+        "b3_dak_type",
+        "b3_bouwlagen",
+        "fid",
+        "geom",
+    ]
+)
+WFS_RAW_NAME = "3DBAG_Amsterdam_Utrecht_lod12_wfs_all_parts_raw.geojson"
+WFS_3D_NAME = "3DBAG_Amsterdam_Utrecht_lod12_wfs_all_parts_3d.geojson"
+
+
+def _wfs_request(bounds):
+    x0, y0, x1, y1 = bounds
+    params = {
+        "service": "WFS",
+        "version": "2.0.0",
+        "request": "GetFeature",
+        "typeNames": WFS_LAYER,
+        "outputFormat": "application/json",
+        "srsName": "EPSG:4326",
+        "bbox": f"{x0:.3f},{y0:.3f},{x1:.3f},{y1:.3f},EPSG:28992",
+        "count": str(WFS_COUNT),
+        "propertyName": WFS_PROPERTIES,
+    }
+    url = WFS_URL + "?" + urllib.parse.urlencode(params)
+    last = None
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=300) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            last = exc
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"3DBAG WFS request failed for {bounds}: {last}")
+
+
+def _wfs_collect_tile(bounds, seen, out, stats):
+    x0, y0, x1, y1 = bounds
+    data = _wfs_request(bounds)
+    features = data.get("features") or []
+    matched = data.get("numberMatched")
+    if (
+        matched is not None
+        and matched > len(features)
+        and (x1 - x0) > WFS_MIN_TILE_M
+        and (y1 - y0) > WFS_MIN_TILE_M
+    ):
+        mx = (x0 + x1) / 2.0
+        my = (y0 + y1) / 2.0
+        for child in (
+            (x0, y0, mx, my),
+            (mx, y0, x1, my),
+            (x0, my, mx, y1),
+            (mx, my, x1, y1),
+        ):
+            _wfs_collect_tile(child, seen, out, stats)
+        return
+    for feature in features:
+        props = feature.get("properties") or {}
+        fid = props.get("fid") or feature.get("id")
+        if fid is None or fid in seen:
+            continue
+        ident = props.get("identificatie")
+        if ident is None:
+            continue
+        seen.add(fid)
+        deel = props.get("b3_pand_deel_id")
+        props["wfs_fid"] = fid
+        props["id"] = f"{ident}-{deel}" if deel is not None else ident
+        props["parent_id"] = ident
+        props["city"] = stats["city"]
+        feat = {
+            "type": "Feature",
+            "properties": props,
+            "geometry": feature.get("geometry"),
+        }
+        if stats["first"]:
+            stats["first"] = False
+        else:
+            out.write(",\n")
+        out.write(json.dumps(feat, ensure_ascii=False, allow_nan=False))
+        stats["count"] += 1
+    stats["tiles"] += 1
+    if stats["tiles"] % 25 == 0:
+        log(f"  WFS tiles={stats['tiles']} features={stats['count']}")
+
+
+def fetch_3dbag_wfs_raw(out_raw: Path) -> Path:
+    raw_path = out_raw / WFS_RAW_NAME
+    if raw_path.exists() and raw_path.stat().st_size > 0:
+        log(f"using existing 3DBAG WFS raw file: {raw_path.name}")
+        return raw_path
+    log("downloading 3DBAG WFS BAG3D:lod12 all BuildingParts ...")
+    seen = set()
+    stats = {"count": 0, "tiles": 0, "first": True, "city": ""}
+    with open(raw_path, "w", encoding="utf-8") as out:
+        out.write('{"type":"FeatureCollection","features":[\n')
+        for city, geom in city_boxes_rd().items():
+            stats["city"] = CITY_LABEL[city]
+            x0, y0, x1, y1 = geom.bounds
+            x = x0
+            while x < x1:
+                y = y0
+                while y < y1:
+                    _wfs_collect_tile(
+                        (x, y, min(x + WFS_TILE_M, x1), min(y + WFS_TILE_M, y1)),
+                        seen,
+                        out,
+                        stats,
+                    )
+                    y += WFS_TILE_M
+                x += WFS_TILE_M
+            log(f"  {CITY_LABEL[city]} WFS done; total features={stats['count']:,}")
+        out.write("\n]}\n")
+    log(f"3DBAG WFS raw written: {raw_path} ({stats['count']:,} features)")
+    return raw_path
+
+
+def _part_polygonal(geom):
+    if geom is None:
+        return None
+    if isinstance(geom, (Polygon, MultiPolygon)):
+        return geom if geom.area > 0 else None
+    if isinstance(geom, GeometryCollection):
+        parts = [
+            part
+            for part in geom.geoms
+            if isinstance(part, (Polygon, MultiPolygon)) and part.area > 0
+        ]
+        if not parts:
+            return None
+        merged = unary_union(parts)
+        return merged if getattr(merged, "area", 0) > 0 else None
+    return None
+
+
+def _part_footprint(boundaries, xy):
+    candidates = []
+    for shell in boundaries:
+        for surface in shell:
+            poly = _part_polygonal(_surface_polygon(surface, xy))
+            if poly is not None and poly.area > 0:
+                candidates.append(poly)
+    if not candidates:
+        return None
+    merged = _part_polygonal(unary_union(candidates))
+    return merged or max(candidates, key=lambda item: item.area)
+
+
+def parse_3dbag_parts(tile_files: list[Path], city_boxes) -> pd.DataFrame:
+    rows = {}
+    for n, path in enumerate(tile_files, 1):
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            data = json.load(handle)
+        transform = data.get("transform") or {}
+        try:
+            sx, sy, sz = transform["scale"]
+            tx, ty, tz = transform["translate"]
+        except Exception:
+            continue
+        objects = data.get("CityObjects") or {}
+        vertices = data.get("vertices") or []
+        xy = [(tx + sx * vertex[0], ty + sy * vertex[1]) for vertex in vertices]
+        for parent_id, parent in objects.items():
+            if parent.get("type") != "Building":
+                continue
+            for child_id in parent.get("children") or []:
+                child = objects.get(child_id)
+                if not child:
+                    continue
+                lod12 = [
+                    geometry
+                    for geometry in child.get("geometry") or []
+                    if str(geometry.get("lod")) == "1.2"
+                ]
+                if not lod12:
+                    continue
+                zmin, zmax = _lod12_z(child, objects, vertices, transform)
+                if zmin is None or zmax is None or zmax <= zmin:
+                    continue
+                boundaries = lod12[0].get("boundaries") or []
+                if not boundaries:
+                    continue
+                surface = boundaries[0][0] if boundaries[0] else None
+                poly = _part_polygonal(_surface_polygon(surface, xy)) if surface else None
+                if poly is None:
+                    poly = _part_footprint(boundaries, xy)
+                if poly is None or poly.area <= 0:
+                    continue
+                rows[child_id] = {
+                    "id": child_id,
+                    "parent_id": parent_id,
+                    "height_nap_m": _r(zmax, 3),
+                    "site_ground_nap_m": _r(zmin, 3),
+                    "area_m2": _r(float(poly.area), 2, True),
+                }
+        if n % 25 == 0 or n == len(tile_files):
+            log(f"  parsed parts {n}/{len(tile_files)}, parts={len(rows):,}")
+    frame = pd.DataFrame(rows.values())
+    frame = frame.drop_duplicates("id").reset_index(drop=True)
+    log(f"3DBAG CityJSON BuildingPart 3D rows: {len(frame):,}")
+    return frame
+
+
+def build_3dbag_wfs_input(
+    tile_files: list[Path], city_boxes, out_raw: Path
+) -> Path:
+    parts = parse_3dbag_parts(tile_files, city_boxes)
+    part_map = {str(row["id"]): row for _, row in parts.iterrows()}
+    raw_path = fetch_3dbag_wfs_raw(out_raw)
+    log("reading downloaded 3DBAG WFS features ...")
+    raw = pyogrio.read_dataframe(raw_path)
+    raw = raw[raw.geometry.notna() & ~raw.geometry.is_empty].reset_index(drop=True)
+    raw = raw.drop_duplicates("wfs_fid").reset_index(drop=True)
+    raw = raw.drop_duplicates("id").reset_index(drop=True)
+    log(f"3DBAG WFS features after dedupe/empty removal: {len(raw):,}")
+
+    source_counts = {"cityjson_lod12_3d": 0, "wfs_70p": 0}
+    records = []
+    for row in raw.to_dict("records"):
+        geometry = row.pop("geometry")
+        ident = str(row["id"])
+        wfs_ground = row.get("b3_h_maaiveld")
+        g50 = row.get("b3_h_50p")
+        part = part_map.get(ident)
+        if part is not None:
+            hnap = part["height_nap_m"]
+            ground = part["site_ground_nap_m"]
+        else:
+            hnap = None
+            ground = None
+        if (
+            hnap is None
+            or ground is None
+            or pd.isna(hnap)
+            or pd.isna(ground)
+            or pd.isna(wfs_ground)
+        ):
+            h = row.get("b3_h_70p")
+            hnap = row.get("b3_h_70p")
+            ground = wfs_ground
+            area = row.get("b3_opp_grond")
+            source = "wfs_70p"
+        else:
+            h = round(float(hnap) - float(ground), 3)
+            area = part["area_m2"] if part is not None else row.get("b3_opp_grond")
+            source = "cityjson_lod12_3d"
+        source_counts[source] += 1
+        try:
+            orig = (
+                None
+                if g50 is None or wfs_ground is None
+                else round(float(g50) - float(wfs_ground), 3)
+            )
+        except Exception:
+            orig = None
+        row.update(
+            {
+                "height_m": h,
+                "height_nap_m": hnap,
+                "site_ground_nap_m": ground,
+                "area_m2": area,
+                "orig_height_m": orig,
+                "orig_height_nap_m": g50,
+                "orig_area_m2": row.get("b3_opp_grond"),
+                "site_3dbag_id": ident,
+                "site_match": "matched" if h is not None else "no_lod12",
+                "height_source": source,
+            }
+        )
+        row["geometry"] = geometry
+        records.append(row)
+
+    final = gpd.GeoDataFrame(records, geometry="geometry", crs=raw.crs)
+    out_path = out_raw / WFS_3D_NAME
+    pyogrio.write_dataframe(
+        final.to_crs(p.WGS84),
+        out_path,
+        driver="GeoJSON",
+        layer_options={"COORDINATE_PRECISION": 6},
+    )
+    log(f"3DBAG WFS 3D input written: {out_path.name} ({len(final):,} features)")
+    log(f"3DBAG WFS height sources: {source_counts}")
+    return out_path
+
+
 def _tile_bboxes(bbox, step):
     xmin, ymin, xmax, ymax = bbox
     nx = max(1, int(math.ceil((xmax - xmin) / step)))
@@ -439,17 +755,23 @@ def fetch_gba_tiled(work: Path, step: float) -> gpd.GeoDataFrame:
     return gba
 
 
-def normalize_gba(gdf: gpd.GeoDataFrame, city_boxes) -> gpd.GeoDataFrame:
+def normalize_gba(
+    gdf: gpd.GeoDataFrame,
+    city_boxes,
+    id_col: str | None = None,
+    height_col: str | None = None,
+) -> gpd.GeoDataFrame:
     g = gdf.to_crs(p.WORK_CRS).copy()
-    id_col = next((c for c in ("cmp_id", "id", "fid") if c in g.columns), None)
+    if id_col is None:
+        id_col = next((c for c in ("cmp_id", "id", "fid") if c in g.columns), None)
     if id_col is None:
         g["cmp_id"] = [f"GBA_{i}" for i in range(len(g))]
         id_col = "cmp_id"
-    height_col = None
-    for c in ("orig_height_m", "height_compared_m", "height_m", "height"):
-        if c in g.columns and g[c].notna().any():
-            height_col = c
-            break
+    if height_col is None:
+        for c in ("orig_height_m", "height_compared_m", "height_m", "height"):
+            if c in g.columns and g[c].notna().any():
+                height_col = c
+                break
     if height_col is None:
         g["height_compared_m"] = None
         height_col = "height_compared_m"
@@ -614,39 +936,136 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="GBA vs 3DBAG pipeline")
     parser.add_argument("--out", required=True, help="output directory (use Google Drive in Colab)")
     parser.add_argument("--work", default=None, help="working/cache directory (default: <out>/work)")
-    parser.add_argument("--gba-file", default=None, help="optional local GBA footprints with height attribute")
+    parser.add_argument(
+        "--gba-file",
+        default=None,
+        help="local GBA GeoJSON/vector file (requires --bag-file)",
+    )
+    parser.add_argument(
+        "--bag-file",
+        "--tdbag-file",
+        dest="bag_file",
+        default=None,
+        help="local 3DBAG GeoJSON/vector file (requires --gba-file)",
+    )
     parser.add_argument("--gba-tile-step", type=float, default=0.03, help="GBA fetch tile size in degrees")
     parser.add_argument("--threads", type=int, default=8, help="3DBAG tile download threads")
+    parser.add_argument(
+        "--figures",
+        action="store_true",
+        help="generate the complete figures/ folder after the pipeline",
+    )
     args = parser.parse_args()
+
+    requested_gba = (
+        Path(args.gba_file).expanduser() if args.gba_file else inputs.DEFAULT_GBA_FILE
+    )
+    requested_bag = (
+        Path(args.bag_file).expanduser() if args.bag_file else inputs.DEFAULT_BAG_FILE
+    )
+    dataset_dirs = sorted({str(requested_gba.parent), str(requested_bag.parent)})
+    environment = inputs.verify_environment(ROOT, dataset_dirs=dataset_dirs)
+    selection = inputs.select_inputs(args.gba_file, args.bag_file)
+    input_summary = inputs.environment_and_input_summary(selection, environment)
 
     out = Path(args.out).resolve()
     work = Path(args.work).resolve() if args.work else out / "work"
     raw_dir = out / "raw"
-    raw_dir.mkdir(parents=True, exist_ok=True)
-    work.mkdir(parents=True, exist_ok=True)
+
+    if selection.mode == "local":
+        planned_outputs = [
+            raw_dir / "3DBAG_Amsterdam_Utrecht_lod12_clean.geojson",
+            raw_dir / "GBA_Amsterdam_Utrecht_lod12_clean.geojson",
+            raw_dir / "GBA_Amsterdam_Utrecht_raw.geojson",
+            out / "GBA_vs_3DBAG.geojson",
+            out / "GBA_vs_3DBAG_false_positives.geojson",
+            out / "GBA_vs_3DBAG_structural_groups.csv",
+            out / "comparison_summary.csv",
+            out / "comparison_category_breakdown.csv",
+            out / "run_metadata.json",
+            out / "comparison_outputs.zip",
+            raw_dir / "lod12_clean.zip",
+            out / "density_accuracy_summary.csv",
+            out / "grid_size_sensitivity.csv",
+            out / "density_distribution_by_grid.csv",
+            out / "density_analysis_report.md",
+            out / "density_analysis_metadata.json",
+            out / "density_map.png",
+            out / "geometric_accuracy_by_density.png",
+            out / "height_accuracy_by_density.png",
+            out / f"density_grid_{int(round(PRIMARY_GRID_SIZE_M))}m.geojson",
+            out / "density_analysis_outputs.zip",
+        ]
+        inputs.ensure_no_input_overwrite(
+            [selection.gba_path, selection.bag_path], planned_outputs
+        )
+
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        work.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise inputs.EnvironmentAccessError(
+            f"Cannot create the output or work directory: {exc}"
+        ) from exc
     os.environ.setdefault("GBA_3DBAG_PROJECT_DIR", str(work))
 
     city_boxes = city_boxes_rd()
+    local_info = {}
+    ref_height_definition = REF_DEF
 
-    index_path = work / "tile_index.fgb"
-    if not index_path.exists():
-        log("downloading 3DBAG tile index ...")
-        if not download(TILE_INDEX_URL, index_path):
-            raise RuntimeError("could not download the 3DBAG tile index")
-    tiles = select_tiles(index_path)
-    tile_files = download_tiles(tiles, work, args.threads)
+    if selection.mode == "online":
+        index_path = work / "tile_index.fgb"
+        if not index_path.exists():
+            log("downloading 3DBAG tile index ...")
+            if not download(TILE_INDEX_URL, index_path):
+                raise RuntimeError("could not download the 3DBAG tile index")
+        tiles = select_tiles(index_path)
+        tile_files = download_tiles(tiles, work, args.threads)
 
-    buildings = parse_3dbag(tile_files, city_boxes)
-    clean_ref, ref, site_map = build_3dbag_layers(buildings, raw_dir)
-    del buildings, clean_ref
-    gc.collect()
+        wfs_input = build_3dbag_wfs_input(tile_files, city_boxes, raw_dir)
+        bag_gdf, bag_info = inputs.load_local_3dbag(wfs_input, city_boxes)
+        clean_ref, ref, site_map = inputs.build_3dbag_layers_from_local(
+            bag_gdf, raw_dir, city_boxes, bag_info
+        )
+        ref_height_definition = bag_info["height_definition"]
+        del bag_gdf, clean_ref
+        gc.collect()
+        log(
+            f"Online 3DBAG WFS input features: {bag_info['feature_count']:,}; "
+            f"normalized reference features: {len(ref):,}."
+        )
+        local_info = {"tdbag": bag_info}
 
-    if args.gba_file:
-        log(f"reading GBA from {args.gba_file}")
-        cmp = normalize_gba(gpd.read_file(args.gba_file), city_boxes)
-    else:
         cmp = fetch_gba_tiled(work, args.gba_tile_step)
         cmp = gpd.GeoDataFrame(cmp, geometry="geometry", crs=p.WORK_CRS)
+    else:
+        gba_gdf, gba_info = inputs.load_local_gba(selection.gba_path, city_boxes)
+        cmp = normalize_gba(
+            gba_gdf,
+            city_boxes,
+            id_col=gba_info["id_column"],
+            height_col=gba_info["height_column"],
+        )
+        del gba_gdf
+        gc.collect()
+        log(
+            f"Local GBA input features: {gba_info['feature_count']:,}; "
+            f"normalized comparison features: {len(cmp):,}."
+        )
+
+        bag_gdf, bag_info = inputs.load_local_3dbag(selection.bag_path, city_boxes)
+        clean_ref, ref, site_map = inputs.build_3dbag_layers_from_local(
+            bag_gdf, raw_dir, city_boxes, bag_info
+        )
+        ref_height_definition = bag_info["height_definition"]
+        del bag_gdf, clean_ref
+        gc.collect()
+        log(
+            f"Local 3DBAG input features: {bag_info['feature_count']:,}; "
+            f"normalized reference features: {len(ref):,}."
+        )
+        local_info = {"gba": gba_info, "tdbag": bag_info}
 
     log("running GBA vs 3DBAG matching ...")
     p.SLIM_OUTPUT = True
@@ -658,9 +1077,10 @@ def main() -> None:
         res.pop(key, None)
     gc.collect()
 
-    out.mkdir(parents=True, exist_ok=True)
-    p.write_geojson(res["main"], out / "GBA_vs_3DBAG.geojson")
-    p.write_geojson(res["false_positives"], out / "GBA_vs_3DBAG_false_positives.geojson")
+    main_result = res["main"]
+    false_positives_result = res["false_positives"]
+    p.write_geojson(main_result, out / "GBA_vs_3DBAG.geojson")
+    p.write_geojson(false_positives_result, out / "GBA_vs_3DBAG_false_positives.geojson")
     if groups is not None and not groups.empty:
         structural = groups[
             (pd.to_numeric(groups["n_3dbag_in_group"], errors="coerce") > 1)
@@ -669,11 +1089,15 @@ def main() -> None:
     else:
         structural = groups
     structural.to_csv(out / "GBA_vs_3DBAG_structural_groups.csv", index=False, encoding="utf-8-sig")
-    res.pop("main", None)
-    res.pop("false_positives", None)
-    res.pop("groups", None)
-    del groups, structural, ref
+    del structural, ref
     gc.collect()
+
+    if selection.mode == "local":
+        log(
+            f"Comparison feature filters: reference {local_info['tdbag']['feature_count']:,} "
+            f"-> {counts['reference_count']:,}; GBA {local_info['gba']['feature_count']:,} "
+            f"-> {counts['compared_count']:,}."
+        )
 
     union_bbox = (
         min(v[0] for v in CITIES.values()), min(v[1] for v in CITIES.values()),
@@ -681,7 +1105,7 @@ def main() -> None:
     )
     area_km2 = sum(p.bbox_area_km2(v) for v in CITIES.values())
     wide, long = p.build_summary_tables([{"comparison": "GBA_vs_3DBAG", "counts": counts}], union_bbox, area_km2)
-    wide["height_3dbag_definition"] = REF_DEF
+    wide["height_3dbag_definition"] = ref_height_definition
     wide["height_compared_definition"] = CMP_DEF
     wide["height_mode_used"] = "site_lod12_reference"
     wide["notes"] = NOTES
@@ -690,26 +1114,88 @@ def main() -> None:
     wide.to_csv(summary_path, index=False, encoding="utf-8-sig")
     long.to_csv(breakdown_path, index=False, encoding="utf-8-sig")
 
+    build_gba_outputs(cmp, site_map, assigned, raw_dir)
+
+    provenance = {
+        "input_mode": selection.mode,
+        "gba_source": (
+            str(selection.gba_path)
+            if selection.gba_path
+            else f"GBA viewer WFS ({p.GBA_WFS})"
+        ),
+        "tdbag_source": (
+            str(selection.bag_path)
+            if selection.bag_path
+            else (
+                f"3DBAG WFS {WFS_LAYER} all BuildingParts ({WFS_URL}) "
+                f"+ CityJSON {TDBAG_RELEASE} 3D heights"
+            )
+        ),
+        "remote_dataset_retrieval": selection.remote_dataset_retrieval,
+        "gba": local_info.get("gba", {}),
+        "tdbag": local_info.get("tdbag", {}),
+    }
+    density_result = run_density_analysis(
+        out_dir=out,
+        main=main_result,
+        false_positives=false_positives_result,
+        groups=groups,
+        counts=counts,
+        provenance=provenance,
+        grid_sizes_m=GRID_SIZES_M,
+        primary_grid_size_m=PRIMARY_GRID_SIZE_M,
+        reference_height_definition=ref_height_definition,
+        compared_height_definition=CMP_DEF,
+    )
+
     meta = {
         "generated_utc": pd.Timestamp.now(tz="UTC").isoformat(),
-        "tdbag_version": TDBAG_RELEASE,
+        "input_mode": selection.mode,
+        "input_selection_reason": selection.reason,
+        "input_selection": input_summary,
+        "gba_source": provenance["gba_source"],
+        "tdbag_source": provenance["tdbag_source"],
+        "remote_dataset_retrieval": selection.remote_dataset_retrieval,
+        "environment_verification": environment,
+        "local_inputs": local_info,
+        "tdbag_version": TDBAG_RELEASE if selection.mode == "online" else None,
+        "tdbag_version_note": (
+            "3DBAG WFS BAG3D:lod12 all BuildingParts; 3D heights from pinned "
+            "CityJSON release v2025.09.03. The live WFS may change over time."
+            if selection.mode == "online"
+            else "Not verifiable from the local file contents; no release metadata is embedded."
+        ),
         "cities": {k: list(v) for k, v in CITIES.items()},
-        "reference_height_definition": REF_DEF,
+        "reference_height_definition": ref_height_definition,
         "compared_height_definition": CMP_DEF,
         "results": {"GBA_vs_3DBAG": counts},
+        "density_analysis": {
+            "primary_grid_size_m": PRIMARY_GRID_SIZE_M,
+            "grid_sizes_m": list(GRID_SIZES_M),
+            "thresholds": density_result["thresholds"],
+            "outputs": density_result["outputs"],
+        },
         "outputs": {
             "GBA_vs_3DBAG": str(out / "GBA_vs_3DBAG.geojson"),
             "GBA_vs_3DBAG_false_positives": str(out / "GBA_vs_3DBAG_false_positives.geojson"),
             "GBA_vs_3DBAG_structural_groups_csv": str(out / "GBA_vs_3DBAG_structural_groups.csv"),
             "comparison_summary_csv": str(summary_path),
             "comparison_category_breakdown_csv": str(breakdown_path),
+            "density_accuracy_summary_csv": density_result["outputs"]["summary_csv"],
+            "density_analysis_report_md": density_result["outputs"]["report_md"],
+            "grid_size_sensitivity_csv": density_result["outputs"]["sensitivity_csv"],
         },
+        "software_versions": _software_versions(),
         "notes": NOTES,
     }
     meta_path = out / "run_metadata.json"
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    build_gba_outputs(cmp, site_map, assigned, raw_dir)
+    res.pop("main", None)
+    res.pop("false_positives", None)
+    res.pop("groups", None)
+    del main_result, false_positives_result, groups, density_result, res
+    gc.collect()
 
     with zipfile.ZipFile(out / "comparison_outputs.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name in (
@@ -724,11 +1210,55 @@ def main() -> None:
     with zipfile.ZipFile(raw_dir / "lod12_clean.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name in ("3DBAG_Amsterdam_Utrecht_lod12_clean.geojson", "GBA_Amsterdam_Utrecht_lod12_clean.geojson"):
             zf.write(raw_dir / name, arcname=name)
+    with zipfile.ZipFile(
+        out / "density_analysis_outputs.zip", "w", compression=zipfile.ZIP_DEFLATED
+    ) as zf:
+        for name in (
+            "density_accuracy_summary.csv",
+            "density_map.png",
+            "geometric_accuracy_by_density.png",
+            "height_accuracy_by_density.png",
+            "density_analysis_report.md",
+            "grid_size_sensitivity.csv",
+            "density_distribution_by_grid.csv",
+            f"density_grid_{int(round(PRIMARY_GRID_SIZE_M))}m.geojson",
+            "density_analysis_metadata.json",
+        ):
+            zf.write(out / name, arcname=name)
 
+    if args.figures:
+        from make_figures_folder import generate_figures
+
+        generate_figures(out)
+
+    log(f"input mode: {selection.mode}")
+    log(f"remote dataset retrieval used: {selection.remote_dataset_retrieval}")
     log(f"matched reference: {counts['matched_reference_count']}")
     log(f"false negatives: {counts['false_negative_count']}, false positives: {counts['false_positive_count']}")
     log(f"height MAE: {counts['height_mae_m']}, RMSE: {counts['height_rmse_m']}, MAPE: {counts['height_mape_pct']}")
     log(f"outputs written to {out}")
+
+
+def _software_versions() -> dict:
+    from importlib.metadata import PackageNotFoundError, version
+
+    packages = (
+        "geopandas",
+        "pyogrio",
+        "pyproj",
+        "shapely",
+        "pandas",
+        "numpy",
+        "matplotlib",
+        "requests",
+    )
+    versions = {"python": sys.version.split()[0]}
+    for name in packages:
+        try:
+            versions[name] = version(name)
+        except PackageNotFoundError:
+            versions[name] = None
+    return versions
 
 
 if __name__ == "__main__":

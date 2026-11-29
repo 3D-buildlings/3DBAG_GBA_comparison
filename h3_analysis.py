@@ -25,6 +25,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pyogrio
+from shapely.geometry import Polygon
 
 try:
     import h3
@@ -198,6 +199,20 @@ def main() -> None:
         )
     cells_df = pd.DataFrame(cell_rows)
     cells_df.to_csv(h3out / "h3_cell_summary.csv", index=False, encoding="utf-8-sig")
+    cell_polygons = gpd.GeoDataFrame(
+        cells_df,
+        geometry=[
+            Polygon([(lng, lat) for lat, lng in h3.cell_to_boundary(cell)])
+            for cell in cells_df["h3"]
+        ],
+        crs=4326,
+    )
+    cell_polygons.to_file(
+        h3out / "h3_cell_summary_polygons.geojson",
+        driver="GeoJSON",
+        engine="pyogrio",
+        index=False,
+    )
     cells_with_groups = int(cells_df["h3"].nunique())
     cells_sparse = int((cells_df["density"] == "Sparse").sum())
     cells_dense = int((cells_df["density"] == "Dense").sum())
@@ -268,6 +283,7 @@ def main() -> None:
         "outputs": {
             "summary": str(h3out / "h3_density_summary.csv"),
             "cells": str(h3out / "h3_cell_summary.csv"),
+            "cell_polygons": str(h3out / "h3_cell_summary_polygons.geojson"),
             "groups": str(h3out / "h3_group_metrics.geojson"),
             "iou_figure": str(h3out / "figure_iou_by_density.png"),
             "height_figure": str(h3out / "figure_height_error_by_density.png"),

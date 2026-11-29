@@ -16,6 +16,7 @@ import matplotlib.pyplot as plt
 from matplotlib import colors as mcolors
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch, Rectangle
+from matplotlib.ticker import FormatStrFormatter, MultipleLocator
 import numpy as np
 import pandas as pd
 import pyogrio
@@ -38,6 +39,9 @@ UTRECHT_BBOX = (5.0, 52.03, 5.18, 52.14)
 AMSTERDAM = (4.9041, 52.3676)
 UTRECHT = (5.1214, 52.0907)
 COLORS = {"3DBAG": "#1565C0", "GBA": "#E07B00", "unmatched": "#9E9E9E"}
+FIG3_IOU_YMIN = 0.93
+FIG3_IOU_YMAX = 1.01
+FIG3_IOU_TICK_STEP = 0.01
 
 
 def save(fig, stem):
@@ -59,7 +63,8 @@ def robust_iou_range(series):
     vals = finite_values(series)
     if vals.size == 0:
         return 0.85, 1.0
-    lo = math.floor(max(0.0, min(0.94, float(np.nanpercentile(vals, 1)) - 0.01)) * 100) / 100
+    lower = float(np.nanpercentile(vals, 5)) - 0.01
+    lo = math.floor(max(0.80, min(0.94, lower)) * 100) / 100
     return lo, 1.0
 
 
@@ -114,9 +119,10 @@ def fig2():
     vals = [s["mean_group_iou"], s["mean_group_f1"], s["mean_group_precision"], s["mean_group_recall"]]
     bars = ax.bar(range(4), vals, color=["#2E7D32", "#388E3C", "#43A047", "#66BB6A"], width=0.65)
     for x, v in zip(range(4), vals):
-        ax.text(x, v, f"{v:.4f}", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+        ax.text(x, v, f"{v:.2f}", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
     ax.set_xticks(range(4), labels)
     ax.set_ylim(max(0.90, min(vals) - 0.03), 1.005)
+    ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
     ax.set_title(f"(b) Group-level geometric metrics\n(n = {int(s['matched_group_count']):,} groups)", fontsize=10)
     ax.grid(axis="y", alpha=0.25)
     ax.set_axisbelow(True)
@@ -125,10 +131,11 @@ def fig2():
     vals = [s["height_mae_m"], s["height_rmse_m"]]
     ax.bar([0, 1], vals, color=["#6A1B9A", "#8E24AA"], width=0.6)
     for x, v in enumerate(vals):
-        ax.text(x, v, f"{v:.4f} m", ha="center", va="bottom", fontsize=9, fontweight="bold")
+        ax.text(x, v, f"{v:.2f} m", ha="center", va="bottom", fontsize=9, fontweight="bold")
     ax.set_xticks([0, 1], ["MAE", "RMSE"])
     ax.set_ylabel("Height error (m)")
     ax.set_ylim(0, max(vals) * 1.25)
+    ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
     ax.set_title(f"(c) Height error\n(MAPE = {s['height_mape_pct']:.2f}%)", fontsize=10)
     ax.grid(axis="y", alpha=0.25)
     ax.set_axisbelow(True)
@@ -163,7 +170,6 @@ def fig3(g):
     order = ["Sparse", "Dense"]
     colors = {"Sparse": "#8ECAE6", "Dense": "#FFB703"}
     data = [g.loc[g["density"] == d, "iou"].dropna() for d in order]
-    lo = robust_iou_range(pd.concat(data) if data else pd.Series(dtype=float))[0]
     fig, ax = plt.subplots(figsize=(6.4, 4.4))
     bp = ax.boxplot(data, positions=[1, 2], widths=0.5, patch_artist=True,
                     showfliers=False, showmeans=True,
@@ -174,13 +180,17 @@ def fig3(g):
         patch.set_facecolor(colors[d]); patch.set_alpha(0.9)
     ax.set_xticks([1, 2])
     ax.set_xticklabels([f"{d}\n(n = {len(x):,})" for d, x in zip(order, data)])
-    ax.set_ylim(lo, 1.0)
+    ax.set_ylim(FIG3_IOU_YMIN, FIG3_IOU_YMAX)
+    ax.yaxis.set_major_locator(MultipleLocator(FIG3_IOU_TICK_STEP))
+    ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
+    ax.tick_params(axis="y", labelsize=8)
     ax.set_ylabel("Group-level polygon IoU")
     ax.set_title("Geometric agreement by H3 density" + resolution_suffix(), fontsize=10.5)
     ax.grid(axis="y", alpha=0.25)
     ax.set_axisbelow(True)
+    text_y = FIG3_IOU_YMIN + (FIG3_IOU_YMAX - FIG3_IOU_YMIN) * 0.05
     for x, s in zip([1, 2], data):
-        ax.text(x, lo + (1.0 - lo) * 0.05, f"mean {s.mean():.4f}\nmedian {s.median():.4f}",
+        ax.text(x, text_y, f"mean {s.mean():.2f}\nmedian {s.median():.2f}",
                 ha="center", va="bottom", fontsize=7.5,
                 bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#cccccc", alpha=0.9))
     fig.tight_layout()
@@ -204,6 +214,7 @@ def fig4(g):
     ax.set_xticks([1, 2])
     ax.set_xticklabels([f"{d}\n(n = {len(x):,})" for d, x in zip(order, data)])
     ax.set_ylim(-lim, lim)
+    ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
     ax.set_ylabel("Height difference, GBA - 3DBAG (m)")
     ax.set_title("Vertical agreement by H3 density" + resolution_suffix(), fontsize=10.5)
     ax.grid(axis="y", alpha=0.25)
@@ -211,11 +222,220 @@ def fig4(g):
     ax.text(0.01, 0.99, "Negative values: GBA lower than 3DBAG.\nDiamond = mean; line = median.",
             transform=ax.transAxes, fontsize=7, color="#555555", va="top")
     for x, s in zip([1, 2], data):
-        ax.text(x, -lim * 0.94, f"mean {s.mean():.3f}\nmedian {s.median():.3f}",
+        ax.text(x, -lim * 0.94, f"mean {s.mean():.2f}\nmedian {s.median():.2f}",
                 ha="center", va="bottom", fontsize=7.5,
                 bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#cccccc", alpha=0.9))
     fig.tight_layout()
     save(fig, "figure4_height_error_by_h3_density")
+
+
+def _normal_pdf(x, mean, sd):
+    return np.exp(-0.5 * ((x - mean) / sd) ** 2) / (sd * math.sqrt(2.0 * math.pi))
+
+
+def _add_distribution_panel(ax, data_by_class, xlim, xlabel, bins=60, legend_loc="upper right", value_digits=2):
+    order = ["Sparse", "Dense"]
+    line_colors = {"Sparse": "#1976D2", "Dense": "#E65100"}
+    stats_lines = []
+    for d in order:
+        values = np.asarray(data_by_class[d], dtype=float)
+        values = values[np.isfinite(values)]
+        if values.size == 0:
+            continue
+        ax.hist(
+            values,
+            bins=bins,
+            range=xlim,
+            density=True,
+            histtype="step",
+            color=line_colors[d],
+            linewidth=1.6,
+            label=f"{d} histogram (n={values.size:,})",
+        )
+        mean = float(values.mean())
+        sd = float(values.std(ddof=1))
+        skew = float(np.mean(((values - mean) / sd) ** 3))
+        x = np.linspace(xlim[0], xlim[1], 700)
+        ax.plot(
+            x,
+            _normal_pdf(x, mean, sd),
+            color=line_colors[d],
+            linestyle="--",
+            linewidth=1.6,
+            label=f"{d} Gaussian fit",
+        )
+        ax.axvline(mean, color=line_colors[d], linestyle=":", linewidth=1.0, alpha=0.85)
+        stats_lines.append(
+            f"{d}: mean={mean:.{value_digits}f}, median={np.median(values):.{value_digits}f}, "
+            f"SD={sd:.{value_digits}f}, skew={skew:.2f}"
+        )
+    ax.set_xlim(*xlim)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel("Density")
+    ax.xaxis.set_major_formatter(FormatStrFormatter("%.2f"))
+    ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
+    ax.grid(alpha=0.22)
+    ax.set_axisbelow(True)
+    ax.text(
+        0.02,
+        0.98,
+        "\n".join(stats_lines),
+        transform=ax.transAxes,
+        ha="left",
+        va="top",
+        fontsize=7.2,
+        bbox=dict(boxstyle="round,pad=0.25", facecolor="white", edgecolor="#cccccc", alpha=0.92),
+    )
+    ax.legend(loc=legend_loc, fontsize=6.8, framealpha=0.92)
+
+
+def fig3_gaussian(g):
+    order = ["Sparse", "Dense"]
+    colors = {"Sparse": "#8ECAE6", "Dense": "#FFB703"}
+    data = {d: g.loc[g["density"] == d, "iou"].dropna().to_numpy(dtype=float) for d in order}
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.2), gridspec_kw={"width_ratios": [0.85, 1.15]})
+
+    ax = axes[0]
+    bp = ax.boxplot(
+        [data[d] for d in order],
+        positions=[1, 2],
+        widths=0.5,
+        patch_artist=True,
+        showfliers=False,
+        showmeans=True,
+        medianprops=dict(color="black", linewidth=1.2),
+        meanprops=dict(marker="D", markerfacecolor="white", markeredgecolor="black", markersize=5),
+        whiskerprops=dict(color="#444444"),
+        capprops=dict(color="#444444"),
+    )
+    for patch, d in zip(bp["boxes"], order):
+        patch.set_facecolor(colors[d])
+        patch.set_alpha(0.9)
+    ax.set_xticks([1, 2])
+    ax.set_xticklabels([f"{d}\n(n = {len(data[d]):,})" for d in order])
+    ax.set_ylim(FIG3_IOU_YMIN, FIG3_IOU_YMAX)
+    ax.yaxis.set_major_locator(MultipleLocator(FIG3_IOU_TICK_STEP))
+    ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
+    ax.tick_params(axis="y", labelsize=8)
+    ax.set_ylabel("Group-level polygon IoU")
+    ax.set_title("(a) Boxplot (zoomed)", fontsize=10.5)
+    ax.grid(axis="y", alpha=0.25)
+    ax.set_axisbelow(True)
+    text_y = FIG3_IOU_YMIN + (FIG3_IOU_YMAX - FIG3_IOU_YMIN) * 0.05
+    for x, d in zip([1, 2], order):
+        values = data[d]
+        ax.text(
+            x,
+            text_y,
+            f"mean {values.mean():.2f}\nmedian {np.median(values):.2f}",
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+            bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#cccccc", alpha=0.9),
+        )
+
+    _add_distribution_panel(
+        axes[1],
+        data,
+        (0.0, 1.0),
+        "Group-level IoU",
+        bins=60,
+        legend_loc="center left",
+    )
+    axes[1].set_title("(b) Empirical distribution and Gaussian fit", fontsize=10.5)
+
+    fig.suptitle("Geometric agreement by H3 density with Gaussian fits", fontsize=12.5, y=0.98)
+    fig.text(
+        0.5,
+        0.01,
+        "Gaussian curves use the sample mean and standard deviation. IoU is bounded and strongly left-skewed; "
+        "the Gaussian fit is shown for reference only.",
+        ha="center",
+        va="bottom",
+        fontsize=7.2,
+        color="#555555",
+    )
+    fig.tight_layout(rect=[0, 0.05, 1, 0.94])
+    save(fig, "figure3_iou_by_h3_density_gaussian")
+
+
+def fig4_gaussian(g):
+    order = ["Sparse", "Dense"]
+    colors = {"Sparse": "#8ECAE6", "Dense": "#FFB703"}
+    data = {d: g.loc[g["density"] == d, "height_diff"].dropna().to_numpy(dtype=float) for d in order}
+    lim = 10.0
+    fig, axes = plt.subplots(1, 2, figsize=(13.0, 5.2), gridspec_kw={"width_ratios": [0.85, 1.15]})
+
+    ax = axes[0]
+    bp = ax.boxplot(
+        [data[d] for d in order],
+        positions=[1, 2],
+        widths=0.5,
+        patch_artist=True,
+        showfliers=False,
+        showmeans=True,
+        medianprops=dict(color="black", linewidth=1.2),
+        meanprops=dict(marker="D", markerfacecolor="white", markeredgecolor="black", markersize=5),
+        whiskerprops=dict(color="#444444"),
+        capprops=dict(color="#444444"),
+    )
+    for patch, d in zip(bp["boxes"], order):
+        patch.set_facecolor(colors[d])
+        patch.set_alpha(0.9)
+    ax.axhline(0, color="black", linewidth=0.9)
+    ax.set_xticks([1, 2])
+    ax.set_xticklabels([f"{d}\n(n = {len(data[d]):,})" for d in order])
+    ax.set_ylim(-lim, lim)
+    ax.yaxis.set_major_formatter(FormatStrFormatter("%.2f"))
+    ax.set_ylabel("Height difference, GBA - 3DBAG (m)")
+    ax.set_title("(a) Boxplot", fontsize=10.5)
+    ax.grid(axis="y", alpha=0.25)
+    ax.set_axisbelow(True)
+    ax.text(
+        0.01,
+        0.99,
+        "Negative values: GBA lower than 3DBAG.\nDiamond = mean; line = median.",
+        transform=ax.transAxes,
+        fontsize=7,
+        color="#555555",
+        va="top",
+    )
+    for x, d in zip([1, 2], order):
+        values = data[d]
+        ax.text(
+            x,
+            -lim * 0.94,
+            f"mean {values.mean():.2f}\nmedian {np.median(values):.2f}",
+            ha="center",
+            va="bottom",
+            fontsize=7.5,
+            bbox=dict(boxstyle="round,pad=0.2", facecolor="white", edgecolor="#cccccc", alpha=0.9),
+        )
+
+    _add_distribution_panel(
+        axes[1],
+        data,
+        (-lim, lim),
+        "Height difference, GBA - 3DBAG (m)",
+        bins=60,
+        legend_loc="upper right",
+        value_digits=2,
+    )
+    axes[1].set_title("(b) Empirical distribution and Gaussian fit", fontsize=10.5)
+
+    fig.suptitle("Vertical agreement by H3 density with Gaussian fits", fontsize=12.5, y=0.98)
+    fig.text(
+        0.5,
+        0.01,
+        "Histograms show values within ±10 m; Gaussian fits use all valid matched pairs. "
+        "The empirical distributions have heavier tails than a Gaussian.",
+        ha="center",
+        va="bottom",
+        fontsize=7.2,
+        color="#555555",
+    )
+    fig.tight_layout(rect=[0, 0.05, 1, 0.94])
+    save(fig, "figure4_height_error_by_h3_density_gaussian")
 
 
 def deg2num(lat, lon, z):
@@ -331,6 +551,7 @@ def fig5():
         cb = fig.colorbar(sm, ax=ax, orientation="horizontal", fraction=0.045, pad=0.02,
                           extend=extend, shrink=0.85)
         cb.ax.tick_params(labelsize=6.5)
+        cb.ax.xaxis.set_major_formatter(FormatStrFormatter("%.2f"))
         cb.set_label(label, fontsize=7)
     n_cells = int(len(cells))
     note = f"H3 cells containing matched groups (n = {n_cells:,})"
@@ -364,7 +585,9 @@ def main():
     fig2()
     groups = load_groups()
     fig3(groups)
+    fig3_gaussian(groups)
     fig4(groups)
+    fig4_gaussian(groups)
     fig5()
 
 
