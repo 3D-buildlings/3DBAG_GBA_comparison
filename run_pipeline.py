@@ -2,9 +2,8 @@
 """Reproduce the GBA vs 3DBAG (Amsterdam + Utrecht) deliverables.
 
 The pipeline automatically chooses Local Input Mode or Online Mode:
-1. in Online Mode, downloads all 3DBAG BuildingParts from the BAG3D:lod12 WFS,
-   joins 3D LoD1.2 heights from the pinned CityJSON tiles, and fetches the GBA
-   LoD1 footprints from the viewer WFS;
+1. in Online Mode, downloads the pinned 3DBAG LoD1.2 CityJSON tiles and fetches
+   the GBA LoD1 footprints from the viewer WFS;
 2. in Local Input Mode, reads and validates both datasets from local files;
 3. builds the GBA / 3DBAG clean and raw GeoJSON deliverables;
 4. runs the GBA vs 3DBAG comparison and writes all summary files and zips;
@@ -23,7 +22,6 @@ import math
 import os
 import sys
 import time
-import urllib.parse
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -393,313 +391,6 @@ def build_3dbag_layers(gdf: gpd.GeoDataFrame, out_raw: Path):
     return clean, ref, site_map
 
 
-WFS_URL = "https://data.3dbag.nl/api/BAG3D/wfs"
-WFS_LAYER = "BAG3D:lod12"
-WFS_TILE_M = 1000.0
-WFS_MIN_TILE_M = 250.0
-WFS_COUNT = 10000
-WFS_PROPERTIES = ",".join(
-    [
-        "identificatie",
-        "b3_pand_deel_id",
-        "b3_dd_id",
-        "b3_h_50p",
-        "b3_h_70p",
-        "b3_h_max",
-        "b3_h_min",
-        "b3_h_maaiveld",
-        "b3_opp_grond",
-        "b3_opp_dak_plat",
-        "b3_opp_dak_schuin",
-        "b3_dak_type",
-        "b3_bouwlagen",
-        "fid",
-        "geom",
-    ]
-)
-WFS_RAW_NAME = "3DBAG_Amsterdam_Utrecht_lod12_wfs_all_parts_raw.geojson"
-WFS_3D_NAME = "3DBAG_Amsterdam_Utrecht_lod12_wfs_all_parts_3d.geojson"
-
-
-def _wfs_request(bounds):
-    x0, y0, x1, y1 = bounds
-    params = {
-        "service": "WFS",
-        "version": "2.0.0",
-        "request": "GetFeature",
-        "typeNames": WFS_LAYER,
-        "outputFormat": "application/json",
-        "srsName": "EPSG:4326",
-        "bbox": f"{x0:.3f},{y0:.3f},{x1:.3f},{y1:.3f},EPSG:28992",
-        "count": str(WFS_COUNT),
-        "propertyName": WFS_PROPERTIES,
-    }
-    url = WFS_URL + "?" + urllib.parse.urlencode(params)
-    last = None
-    for attempt in range(4):
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=300) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except Exception as exc:
-            last = exc
-            time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"3DBAG WFS request failed for {bounds}: {last}")
-
-
-def _wfs_collect_tile(bounds, seen, out, stats):
-    x0, y0, x1, y1 = bounds
-    data = _wfs_request(bounds)
-    features = data.get("features") or []
-    matched = data.get("numberMatched")
-    if (
-        matched is not None
-        and matched > len(features)
-        and (x1 - x0) > WFS_MIN_TILE_M
-        and (y1 - y0) > WFS_MIN_TILE_M
-    ):
-        mx = (x0 + x1) / 2.0
-        my = (y0 + y1) / 2.0
-        for child in (
-            (x0, y0, mx, my),
-            (mx, y0, x1, my),
-            (x0, my, mx, y1),
-            (mx, my, x1, y1),
-        ):
-            _wfs_collect_tile(child, seen, out, stats)
-        return
-    for feature in features:
-        props = feature.get("properties") or {}
-        fid = props.get("fid") or feature.get("id")
-        if fid is None or fid in seen:
-            continue
-        ident = props.get("identificatie")
-        if ident is None:
-            continue
-        seen.add(fid)
-        deel = props.get("b3_pand_deel_id")
-        props["wfs_fid"] = fid
-        props["id"] = f"{ident}-{deel}" if deel is not None else ident
-        props["parent_id"] = ident
-        props["city"] = stats["city"]
-        feat = {
-            "type": "Feature",
-            "properties": props,
-            "geometry": feature.get("geometry"),
-        }
-        if stats["first"]:
-            stats["first"] = False
-        else:
-            out.write(",\n")
-        out.write(json.dumps(feat, ensure_ascii=False, allow_nan=False))
-        stats["count"] += 1
-    stats["tiles"] += 1
-    if stats["tiles"] % 25 == 0:
-        log(f"  WFS tiles={stats['tiles']} features={stats['count']}")
-
-
-def fetch_3dbag_wfs_raw(out_raw: Path) -> Path:
-    raw_path = out_raw / WFS_RAW_NAME
-    if raw_path.exists() and raw_path.stat().st_size > 0:
-        log(f"using existing 3DBAG WFS raw file: {raw_path.name}")
-        return raw_path
-    log("downloading 3DBAG WFS BAG3D:lod12 all BuildingParts ...")
-    seen = set()
-    stats = {"count": 0, "tiles": 0, "first": True, "city": ""}
-    with open(raw_path, "w", encoding="utf-8") as out:
-        out.write('{"type":"FeatureCollection","features":[\n')
-        for city, geom in city_boxes_rd().items():
-            stats["city"] = CITY_LABEL[city]
-            x0, y0, x1, y1 = geom.bounds
-            x = x0
-            while x < x1:
-                y = y0
-                while y < y1:
-                    _wfs_collect_tile(
-                        (x, y, min(x + WFS_TILE_M, x1), min(y + WFS_TILE_M, y1)),
-                        seen,
-                        out,
-                        stats,
-                    )
-                    y += WFS_TILE_M
-                x += WFS_TILE_M
-            log(f"  {CITY_LABEL[city]} WFS done; total features={stats['count']:,}")
-        out.write("\n]}\n")
-    log(f"3DBAG WFS raw written: {raw_path} ({stats['count']:,} features)")
-    return raw_path
-
-
-def _part_polygonal(geom):
-    if geom is None:
-        return None
-    if isinstance(geom, (Polygon, MultiPolygon)):
-        return geom if geom.area > 0 else None
-    if isinstance(geom, GeometryCollection):
-        parts = [
-            part
-            for part in geom.geoms
-            if isinstance(part, (Polygon, MultiPolygon)) and part.area > 0
-        ]
-        if not parts:
-            return None
-        merged = unary_union(parts)
-        return merged if getattr(merged, "area", 0) > 0 else None
-    return None
-
-
-def _part_footprint(boundaries, xy):
-    candidates = []
-    for shell in boundaries:
-        for surface in shell:
-            poly = _part_polygonal(_surface_polygon(surface, xy))
-            if poly is not None and poly.area > 0:
-                candidates.append(poly)
-    if not candidates:
-        return None
-    merged = _part_polygonal(unary_union(candidates))
-    return merged or max(candidates, key=lambda item: item.area)
-
-
-def parse_3dbag_parts(tile_files: list[Path], city_boxes) -> pd.DataFrame:
-    rows = {}
-    for n, path in enumerate(tile_files, 1):
-        with gzip.open(path, "rt", encoding="utf-8") as handle:
-            data = json.load(handle)
-        transform = data.get("transform") or {}
-        try:
-            sx, sy, sz = transform["scale"]
-            tx, ty, tz = transform["translate"]
-        except Exception:
-            continue
-        objects = data.get("CityObjects") or {}
-        vertices = data.get("vertices") or []
-        xy = [(tx + sx * vertex[0], ty + sy * vertex[1]) for vertex in vertices]
-        for parent_id, parent in objects.items():
-            if parent.get("type") != "Building":
-                continue
-            for child_id in parent.get("children") or []:
-                child = objects.get(child_id)
-                if not child:
-                    continue
-                lod12 = [
-                    geometry
-                    for geometry in child.get("geometry") or []
-                    if str(geometry.get("lod")) == "1.2"
-                ]
-                if not lod12:
-                    continue
-                zmin, zmax = _lod12_z(child, objects, vertices, transform)
-                if zmin is None or zmax is None or zmax <= zmin:
-                    continue
-                boundaries = lod12[0].get("boundaries") or []
-                if not boundaries:
-                    continue
-                surface = boundaries[0][0] if boundaries[0] else None
-                poly = _part_polygonal(_surface_polygon(surface, xy)) if surface else None
-                if poly is None:
-                    poly = _part_footprint(boundaries, xy)
-                if poly is None or poly.area <= 0:
-                    continue
-                rows[child_id] = {
-                    "id": child_id,
-                    "parent_id": parent_id,
-                    "height_nap_m": _r(zmax, 3),
-                    "site_ground_nap_m": _r(zmin, 3),
-                    "area_m2": _r(float(poly.area), 2, True),
-                }
-        if n % 25 == 0 or n == len(tile_files):
-            log(f"  parsed parts {n}/{len(tile_files)}, parts={len(rows):,}")
-    frame = pd.DataFrame(rows.values())
-    frame = frame.drop_duplicates("id").reset_index(drop=True)
-    log(f"3DBAG CityJSON BuildingPart 3D rows: {len(frame):,}")
-    return frame
-
-
-def build_3dbag_wfs_input(
-    tile_files: list[Path], city_boxes, out_raw: Path
-) -> Path:
-    parts = parse_3dbag_parts(tile_files, city_boxes)
-    part_map = {str(row["id"]): row for _, row in parts.iterrows()}
-    raw_path = fetch_3dbag_wfs_raw(out_raw)
-    log("reading downloaded 3DBAG WFS features ...")
-    raw = pyogrio.read_dataframe(raw_path)
-    raw = raw[raw.geometry.notna() & ~raw.geometry.is_empty].reset_index(drop=True)
-    raw = raw.drop_duplicates("wfs_fid").reset_index(drop=True)
-    raw = raw.drop_duplicates("id").reset_index(drop=True)
-    log(f"3DBAG WFS features after dedupe/empty removal: {len(raw):,}")
-
-    source_counts = {"cityjson_lod12_3d": 0, "wfs_70p": 0}
-    records = []
-    for row in raw.to_dict("records"):
-        geometry = row.pop("geometry")
-        ident = str(row["id"])
-        wfs_ground = row.get("b3_h_maaiveld")
-        g50 = row.get("b3_h_50p")
-        part = part_map.get(ident)
-        if part is not None:
-            hnap = part["height_nap_m"]
-            ground = part["site_ground_nap_m"]
-        else:
-            hnap = None
-            ground = None
-        if (
-            hnap is None
-            or ground is None
-            or pd.isna(hnap)
-            or pd.isna(ground)
-            or pd.isna(wfs_ground)
-        ):
-            h = row.get("b3_h_70p")
-            hnap = row.get("b3_h_70p")
-            ground = wfs_ground
-            area = row.get("b3_opp_grond")
-            source = "wfs_70p"
-        else:
-            h = round(float(hnap) - float(ground), 3)
-            area = part["area_m2"] if part is not None else row.get("b3_opp_grond")
-            source = "cityjson_lod12_3d"
-        source_counts[source] += 1
-        try:
-            orig = (
-                None
-                if g50 is None or wfs_ground is None
-                else round(float(g50) - float(wfs_ground), 3)
-            )
-        except Exception:
-            orig = None
-        row.update(
-            {
-                "height_m": h,
-                "height_nap_m": hnap,
-                "site_ground_nap_m": ground,
-                "area_m2": area,
-                "orig_height_m": orig,
-                "orig_height_nap_m": g50,
-                "orig_area_m2": row.get("b3_opp_grond"),
-                "site_3dbag_id": ident,
-                "site_match": "matched" if h is not None else "no_lod12",
-                "height_source": source,
-            }
-        )
-        row["geometry"] = geometry
-        records.append(row)
-
-    final = gpd.GeoDataFrame(records, geometry="geometry", crs=raw.crs)
-    out_path = out_raw / WFS_3D_NAME
-    pyogrio.write_dataframe(
-        final.to_crs(p.WGS84),
-        out_path,
-        driver="GeoJSON",
-        layer_options={"COORDINATE_PRECISION": 6},
-    )
-    log(f"3DBAG WFS 3D input written: {out_path.name} ({len(final):,} features)")
-    log(f"3DBAG WFS height sources: {source_counts}")
-    return out_path
-
-
 def _tile_bboxes(bbox, step):
     xmin, ymin, xmax, ymax = bbox
     nx = max(1, int(math.ceil((xmax - xmin) / step)))
@@ -1023,19 +714,10 @@ def main() -> None:
         tiles = select_tiles(index_path)
         tile_files = download_tiles(tiles, work, args.threads)
 
-        wfs_input = build_3dbag_wfs_input(tile_files, city_boxes, raw_dir)
-        bag_gdf, bag_info = inputs.load_local_3dbag(wfs_input, city_boxes)
-        clean_ref, ref, site_map = inputs.build_3dbag_layers_from_local(
-            bag_gdf, raw_dir, city_boxes, bag_info
-        )
-        ref_height_definition = bag_info["height_definition"]
-        del bag_gdf, clean_ref
+        buildings = parse_3dbag(tile_files, city_boxes)
+        clean_ref, ref, site_map = build_3dbag_layers(buildings, raw_dir)
+        del buildings, clean_ref
         gc.collect()
-        log(
-            f"Online 3DBAG WFS input features: {bag_info['feature_count']:,}; "
-            f"normalized reference features: {len(ref):,}."
-        )
-        local_info = {"tdbag": bag_info}
 
         cmp = fetch_gba_tiled(work, args.gba_tile_step)
         cmp = gpd.GeoDataFrame(cmp, geometry="geometry", crs=p.WORK_CRS)
@@ -1126,10 +808,7 @@ def main() -> None:
         "tdbag_source": (
             str(selection.bag_path)
             if selection.bag_path
-            else (
-                f"3DBAG WFS {WFS_LAYER} all BuildingParts ({WFS_URL}) "
-                f"+ CityJSON {TDBAG_RELEASE} 3D heights"
-            )
+            else f"3DBAG CityJSON release {TDBAG_RELEASE} ({TILE_INDEX_URL})"
         ),
         "remote_dataset_retrieval": selection.remote_dataset_retrieval,
         "gba": local_info.get("gba", {}),
@@ -1160,8 +839,7 @@ def main() -> None:
         "local_inputs": local_info,
         "tdbag_version": TDBAG_RELEASE if selection.mode == "online" else None,
         "tdbag_version_note": (
-            "3DBAG WFS BAG3D:lod12 all BuildingParts; 3D heights from pinned "
-            "CityJSON release v2025.09.03. The live WFS may change over time."
+            "Pinned online 3DBAG release."
             if selection.mode == "online"
             else "Not verifiable from the local file contents; no release metadata is embedded."
         ),
