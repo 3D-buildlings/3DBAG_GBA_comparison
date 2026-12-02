@@ -50,16 +50,19 @@ The pipeline supports two execution modes and never mixes them:
 
 - **Local Input Mode** reads both datasets from local GeoJSON/vector files.
 - **Online Mode** retrieves both datasets with the original online mechanisms:
-  3DBAG CityJSON tiles pinned to release **v2025.09.03**
-  (`https://data.3dbag.nl/v20250903/`) and the live GBA viewer WFS
-  (`https://tubvsig-so2sat-vm1.srv.mwn.de`).
+  all **BAG3D:lod12 BuildingParts** from the live 3DBAG WFS
+  (`https://data.3dbag.nl/api/BAG3D/wfs`), 3D LoD1.2 heights from CityJSON tiles
+  pinned to release **v2025.09.03** (`https://data.3dbag.nl/v20250903/`), and the
+  live GBA viewer WFS (`https://tubvsig-so2sat-vm1.srv.mwn.de`).
 
-Default local paths:
+Default local paths (optional; no-input runs use Online Mode if these are absent):
 
 ```
-D:\GBA_3DBAG_outputs\raw\GBA_Amsterdam_Utrecht_raw.geojson
-D:\GBA_3DBAG_outputs\raw\3DBAG_Amsterdam_Utrecht_lod12_clean.geojson
+data/GBA_Amsterdam_Utrecht_raw.geojson
+data/3DBAG_Amsterdam_Utrecht_lod12_clean.geojson
 ```
+
+They can be overridden with `GBA_3DBAG_GBA_FILE` and `GBA_3DBAG_BAG_FILE`.
 
 Automatic input selection:
 
@@ -81,14 +84,28 @@ configured dataset directories. A failure there stops the run. If both configure
 dataset files are absent and their directories are accessible, Online Mode is selected.
 Required drive letters are not hardcoded, so the repository can run on machines without
 `D:` or `E:`; to enforce strict drive checks, set the environment variable
-`GBA_3DBAG_REQUIRED_DRIVES` (for example `D:\;E:\`). The default local paths use `D:`;
-on other machines, either pass `--gba-file` and `--bag-file`, or let Online Mode run.
+`GBA_3DBAG_REQUIRED_DRIVES` (for example `D:\;E:\`). By default the optional local
+files live under `data/`; on other machines, either pass `--gba-file` and `--bag-file`,
+set `GBA_3DBAG_GBA_FILE`/`GBA_3DBAG_BAG_FILE`, or let Online Mode run.
 
-Online Mode downloads the GBA LoD1 data from the official viewer WFS and the 3DBAG
-CityJSON tiles for the Amsterdam + Utrecht study areas only. It does not download the
-entire Netherlands. The GBA authors request that their WFS not be used for bulk or
-automated extraction; for a public, reproducible run, supply a local GBA file obtained
-from the official GBA.LoD1 release and keep it with your project or archive.
+Online Mode downloads the GBA LoD1 data from the official viewer WFS and, for the
+3DBAG side, downloads all BuildingParts from the `BAG3D:lod12` WFS for the
+Amsterdam + Utrecht study areas only, then joins 3D LoD1.2 heights from the pinned
+CityJSON tiles. It does not download the entire Netherlands. The GBA authors request
+that their WFS not be used for bulk or automated extraction; for a public,
+reproducible run, supply a local GBA file obtained from the official GBA.LoD1 release
+and keep it with your project or archive.
+
+Online Mode follows the same input-preparation steps as the paper reference run:
+the 3DBAG WFS download is written atomically, failed tiles are retried with backoff,
+and any tile that still fails is listed in
+`raw/3DBAG_Amsterdam_Utrecht_lod12_wfs_all_parts_failed_tiles.json` so the next run
+resumes only those tiles. BuildingParts without a 3D height in the pinned CityJSON
+tiles are looked up in the 3DBAG pand API and, where still unavailable, use the WFS
+70th-percentile height. Downloaded features are deduplicated by `wfs_fid` and `id`,
+empty geometries are removed, and the input is written with 6-decimal coordinate
+precision. Because both WFS services are live, exact reproduction of the paper
+numbers still requires the same fixed local inputs.
 
 ## Setup
 
@@ -117,8 +134,8 @@ Local Input Mode with explicit custom files:
 
 ```bash
 python run_pipeline.py --out /path/to/output --work /path/to/work ^
-  --gba-file "D:\GBA_3DBAG_outputs\raw\GBA_Amsterdam_Utrecht_raw.geojson" ^
-  --bag-file "D:\GBA_3DBAG_outputs\raw\3DBAG_Amsterdam_Utrecht_lod12_clean.geojson"
+  --gba-file "data/GBA_Amsterdam_Utrecht_raw.geojson" ^
+  --bag-file "data/3DBAG_Amsterdam_Utrecht_lod12_clean.geojson"
 ```
 
 `--tdbag-file` is accepted as an alias for `--bag-file`.
@@ -349,42 +366,46 @@ Command used for the reference output:
 python run_pipeline.py --out D:\GBA_3DBAG_outputs --work D:\GBA_3DBAG_work
 ```
 
-Data: 3DBAG `v2025.09.03` (pinned) + GBA WFS fetched 2026-11-16.
+Data: 3DBAG WFS `BAG3D:lod12` all BuildingParts + CityJSON `v2025.09.03` 3D heights;
+GBA WFS. Reference values below use the fixed local inputs from 2026-11-29.
 
 | item | value |
 |---|---|
-| 3DBAG buildings | 473,690 |
-| GBA buildings | 512,327 |
-| matched 3DBAG buildings | 471,840 |
-| false negatives | 1,850 |
-| false positives | 39,639 |
-| matched overlap groups | 468,999 |
-| height MAE | 2.4663 m |
-| height RMSE | 3.4057 m |
-| height MAPE | 43.15% |
+| 3DBAG reference buildings | 474,635 |
+| GBA buildings | 512,325 |
+| matched 3DBAG buildings | 472,691 |
+| false negatives | 1,944 |
+| false positives | 39,748 |
+| matched overlap groups | 469,101 |
+| height MAE | 2.4676 m |
+| height RMSE | 3.4100 m |
+| height MAPE | 43.13% |
 
-Small variations in these counts are expected if the live GBA WFS changes. For exact
-reproduction, supply fixed local inputs with both `--gba-file` and `--bag-file`.
+Small variations in these counts are expected because the 3DBAG WFS and GBA WFS are
+live. For exact reproduction, supply fixed local inputs with both `--gba-file` and
+`--bag-file`.
 
 ### Reference H3 results (Amsterdam + Utrecht, resolution 8)
 
 - Occupied H3 cells: 877 (874 contain matched groups)
-- Density threshold: median = 127 reference buildings per occupied cell
-  (`Dense`: >= 127; `Sparse`: < 127)
-- Groups: 468,999 (466,184 one-to-one + 2,815 multi-feature groups)
+- Density threshold: median = 130 reference buildings per occupied cell
+  (`Dense`: >= 130; `Sparse`: < 130)
+- Cells: 435 Sparse, 439 Dense
+- Groups: 469,101 (465,847 one-to-one + 3,254 multi-feature groups)
 
 | Density | Groups | Mean IoU | Median IoU | Mean signed height error (m) | Median signed height error (m) | Mean absolute height error (m) | RMSE (m) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Sparse | 15,670 | 0.9619 | 0.9948 | -1.589 | -1.348 | 3.070 | 5.302 |
-| Dense | 453,329 | 0.9727 | 0.9912 | -0.999 | -0.813 | 2.445 | 3.321 |
+| Sparse | 15,862 | 0.9557 | 0.9915 | -1.5549 | -1.3455 | 3.0705 | 5.1947 |
+| Dense | 453,239 | 0.9684 | 0.9888 | -1.0025 | -0.8140 | 2.4465 | 3.3303 |
 
 The signed error is `GBA - 3DBAG`. Dense cells show a higher mean IoU and lower absolute
 height error, while sparse cells have a higher median IoU but a heavier lower tail.
 
 ## Notes
 
-- 3DBAG tile index and CityJSON files are pinned to `v2025.09.03` in Online Mode so the
-  3DBAG side is reproducible.
+- 3DBAG BuildingParts come from the live `BAG3D:lod12` WFS; their 3D LoD1.2 heights
+  are joined from CityJSON tiles pinned to `v2025.09.03`. The WFS geometry set is not
+  pinned, so WFS changes can affect exact counts.
 - Building matching uses spatial overlap groups (1:1, many-to-one, one-to-many, many-to-many).
 - False negatives are 3DBAG buildings without an accepted GBA match; false positives are
   GBA footprints without an accepted 3DBAG match.

@@ -28,9 +28,18 @@ from pyproj import Transformer
 
 import pipeline_lib as p
 
-DEFAULT_GBA_FILE = Path(r"D:\GBA_3DBAG_outputs\raw\GBA_Amsterdam_Utrecht_raw.geojson")
+_ROOT = Path(__file__).resolve().parent
+DEFAULT_GBA_FILE = Path(
+    os.environ.get(
+        "GBA_3DBAG_GBA_FILE",
+        str(_ROOT / "data" / "GBA_Amsterdam_Utrecht_raw.geojson"),
+    )
+)
 DEFAULT_BAG_FILE = Path(
-    r"D:\GBA_3DBAG_outputs\raw\3DBAG_Amsterdam_Utrecht_lod12_clean.geojson"
+    os.environ.get(
+        "GBA_3DBAG_BAG_FILE",
+        str(_ROOT / "data" / "3DBAG_Amsterdam_Utrecht_lod12_clean.geojson"),
+    )
 )
 DEFAULT_DATASET_DIR = DEFAULT_GBA_FILE.parent
 def _env_required_drives():
@@ -303,7 +312,7 @@ def select_inputs(
         )
         p.log("Input selection: Online Mode (both default local files are absent).")
         p.log(f"  GBA source: GBA viewer WFS ({p.GBA_WFS})")
-        p.log(f"  3DBAG source: pinned 3DBAG CityJSON tiles")
+        p.log("  3DBAG source: 3DBAG WFS BAG3D:lod12 all BuildingParts + CityJSON 3D heights")
         p.log("  Remote dataset retrieval: enabled.")
         return selection
 
@@ -915,7 +924,7 @@ def environment_and_input_summary(selection: InputSelection, environment: dict) 
         "input_selection_reason": selection.reason,
         "explicit_paths": selection.explicit,
         "gba_source": str(selection.gba_path) if selection.gba_path else f"GBA viewer WFS ({p.GBA_WFS})",
-        "tdbag_source": str(selection.bag_path) if selection.bag_path else "pinned 3DBAG CityJSON tiles",
+        "tdbag_source": str(selection.bag_path) if selection.bag_path else "3DBAG WFS BAG3D:lod12 all BuildingParts + CityJSON 3D heights",
         "remote_dataset_retrieval": selection.remote_dataset_retrieval,
         "environment_verification": environment,
     }
