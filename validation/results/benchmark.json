@@ -1,0 +1,37 @@
+{
+  "generated_utc": "2026-12-05T14:41:00.548743+00:00",
+  "python": "3.14.6",
+  "platform": "Windows-11-10.0.26100-SP0",
+  "cpu_count": 12,
+  "n_buildings": 10000,
+  "engine_results": {
+    "reference": {
+      "seconds": 74.983
+    },
+    "fast_sequential": {
+      "seconds": 2.13,
+      "speedup_vs_reference": 35.2
+    },
+    "fast_parallel": {
+      "seconds": 1.076,
+      "jobs": 8,
+      "speedup_vs_reference": 69.69,
+      "speedup_vs_fast_sequential": 1.98
+    }
+  },
+  "numba": {
+    "available": true,
+    "n_pairs": 200000,
+    "first_call_s": 0.0029,
+    "warm_min_s": 0.0031,
+    "numpy_min_s": 0.0121,
+    "warm_speedup": 3.9
+  },
+  "memory": {
+    "n_buildings": 1600,
+    "reference_peak_mb": 15.9,
+    "fast_peak_mb": 15.8
+  },
+  "equivalence": "PASS",
+  "equivalence_failures": []
+}

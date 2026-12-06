@@ -15,3 +15,14 @@ outputs_local/
 *.part
 *_run.log
 *_run.err.log
+
+# validation run artefacts (the small synthetic inputs are kept)
+validation/out_*/
+validation/work_*/
+validation/notebook_out/
+validation/notebook_work/
+!validation/data/
+!validation/data/*.geojson
+SKILL
+out
+data

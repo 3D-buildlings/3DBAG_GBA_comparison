@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import math
@@ -7,6 +7,7 @@ import shutil
 import time
 import zipfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,10 +16,16 @@ import numpy as np
 import pandas as pd
 import pyogrio
 import requests
+import shapely
 from pyproj import Transformer
 from shapely import STRtree, force_2d, make_valid
 from shapely.geometry import GeometryCollection, MultiPolygon, Polygon, box, shape
 from shapely.ops import unary_union
+
+try:  # tqdm is a hard requirement of the project, but keep the engine importable.
+    from tqdm.auto import tqdm
+except Exception:  # pragma: no cover - only when tqdm is not installed
+    tqdm = None
 
 WGS84 = "EPSG:4326"
 WORK_CRS = "EPSG:28992"
@@ -672,7 +679,10 @@ def _category_for_counts(n_ref, n_cmp):
 
 
 def _ref_base(ref, idx, comparison):
-    row = ref.iloc[idx]
+    # Accept a row mapping (dict / _ColumnRow) as well as a DataFrame; the
+    # optimized engine passes a column-array row view to avoid a pandas Series
+    # per building.
+    row = ref.iloc[idx] if isinstance(ref, pd.DataFrame) else ref
     return {
         "comparison": comparison,
         "ref_index": int(idx),
@@ -704,7 +714,7 @@ def _ref_base(ref, idx, comparison):
 
 
 def _cmp_base(cmp, idx, comparison):
-    row = cmp.iloc[idx]
+    row = cmp.iloc[idx] if isinstance(cmp, pd.DataFrame) else cmp
     return {
         "comparison": comparison,
         "cmp_index": int(idx),
@@ -822,8 +832,12 @@ def _fp_record(cmp, idx, comparison, best_pair):
     return rec
 
 
-def compare_datasets(ref, cmp, comparison_name, height_mode="50p"):
-    """Match compared polygons to 3DBAG reference buildings and compute metrics."""
+def _compare_datasets_reference(ref, cmp, comparison_name, height_mode="50p"):
+    """Original matching engine, kept verbatim as the validation reference.
+
+    Do not optimize this function: it is the ground truth used by
+    test_matching_equivalence.py and by the notebook benchmark.
+    """
     if height_mode not in ("50p", "max"):
         raise ValueError("height_mode must be '50p' or 'max'.")
     ref = ref.reset_index(drop=True).copy()
@@ -1260,6 +1274,1118 @@ def compare_datasets(ref, cmp, comparison_name, height_mode="50p"):
         "counts": counts,
         "pairs": pairs,
     }
+
+# ---------------------------------------------------------------------------
+# Optimized matching engine
+# ---------------------------------------------------------------------------
+# The reference engine above performs several pandas ``Series``/``.iloc``
+# operations per building.  With ~500k buildings that bookkeeping dominated the
+# run time (measured: >70% of the matching stage).  The engine below keeps the
+# exact same matching rules, geometry operations, record fields, and ordering,
+# but reads rows from column arrays and evaluates the per-pair thresholds with
+# a CPU kernel.  ``_compare_datasets_reference`` remains available as the
+# validation ground truth.
+
+_REF_COLUMNS = (
+    "ref_id",
+    "ref_bag_id",
+    "ref_source",
+    "ref_area_m2",
+    "height_3dbag_m",
+    "height_3dbag_method",
+    "height_3dbag_50p_m",
+    "height_3dbag_max_m",
+    "height_3dbag_definition",
+    "height_3dbag_max_definition",
+    "h_roof50_3dbag_m",
+    "h_roofmax_3dbag_m",
+    "h_ground_3dbag_m",
+    "h_nok_3dbag_m",
+    "bouwjaar_3dbag",
+    "status_3dbag",
+    "b3_bouwlagen",
+    "b3_dak_type",
+    "b3_kwaliteitsindicator",
+)
+
+_CMP_COLUMNS = (
+    "cmp_id",
+    "cmp_source",
+    "cmp_source_id",
+    "cmp_area_m2",
+    "height_compared_m",
+    "height_compared_method",
+    "height_compared_50p_m",
+    "height_compared_max_m",
+    "height_compared_definition",
+    "h_roof50_cmp_m",
+    "h_ground_cmp_m",
+    "h_roof70_cmp_m",
+    "h_roofmax_cmp_m",
+    "year_built_cmp",
+    "status_cmp",
+    "pc_source_cmp",
+    "pc_year_cmp",
+    "reconstruction_success_cmp",
+    "n_parts_cmp",
+    "gba_source",
+    "gba_var",
+)
+
+
+class _ColumnStore:
+    """Column arrays for fast row access without building one dict per row."""
+
+    __slots__ = ("data",)
+
+    def __init__(self, frame, columns):
+        self.data = {
+            name: frame[name].to_numpy()
+            for name in columns
+            if name in frame.columns
+        }
+
+
+class _ColumnRow:
+    """Mapping-like ``.get`` view over one row of a :class:`_ColumnStore`."""
+
+    __slots__ = ("_data", "_index")
+
+    def __init__(self, data, index):
+        self._data = data
+        self._index = index
+
+    def get(self, name, default=None):
+        column = self._data.get(name)
+        if column is None:
+            return default
+        return column[self._index]
+
+
+_ACCEL_MODULE = None
+_ACCEL_TRIED = False
+
+
+def _accel():
+    """Lazily import pipeline_accel; return None when unavailable."""
+    global _ACCEL_MODULE, _ACCEL_TRIED
+    if not _ACCEL_TRIED:
+        _ACCEL_TRIED = True
+        try:
+            import pipeline_accel
+
+            _ACCEL_MODULE = pipeline_accel
+        except Exception:  # pragma: no cover - optional acceleration module
+            _ACCEL_MODULE = None
+    return _ACCEL_MODULE
+
+
+def _row_value(store, name, index):
+    column = store.data.get(name)
+    return None if column is None else column[index]
+
+
+def _numeric_array(frame, column):
+    if column not in frame.columns:
+        return np.full(len(frame), np.nan, dtype=float)
+    return pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=float)
+
+
+def _weighted_mean_one(value, weight):
+    """One-value equivalent of ``_wavg`` (same multiply/divide sequence)."""
+    value = float(value)
+    weight = float(weight)
+    if math.isnan(value) or math.isnan(weight) or weight <= 0:
+        return None
+    return float(value * weight / weight)
+
+
+def _weighted_mean_arrays(values, weights):
+    """NumPy equivalent of ``_wavg`` on already numeric arrays."""
+    values = np.asarray(values, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    mask = ~np.isnan(values) & ~np.isnan(weights) & (weights > 0)
+    if not mask.any():
+        return None
+    return float(np.sum(values[mask] * weights[mask]) / np.sum(weights[mask]))
+
+
+def _metric_arrays(
+    inter_area,
+    ref_area,
+    cmp_area,
+    centroid_distance,
+    ref_centroid_in_cmp,
+    cmp_centroid_in_ref,
+):
+    accel = _accel()
+    args = (
+        inter_area,
+        ref_area,
+        cmp_area,
+        centroid_distance,
+        ref_centroid_in_cmp,
+        cmp_centroid_in_ref,
+        MIN_INTERSECTION_AREA_M2,
+        PAIR_IOU_MIN,
+        CONTAINMENT_OVERLAP_MIN,
+        CENTROID_MAX_DIST_M,
+        CENTROID_MIN_IOU,
+    )
+    if accel is not None:
+        return accel.compute_pair_metrics(*args)
+    return _pair_metrics_numpy(*args)
+
+
+def _pair_metrics_numpy(
+    inter_area,
+    ref_area,
+    cmp_area,
+    centroid_distance,
+    ref_centroid_in_cmp,
+    cmp_centroid_in_ref,
+    min_intersection_area,
+    pair_iou_min,
+    containment_overlap_min,
+    centroid_max_dist,
+    centroid_min_iou,
+):
+    valid = (
+        np.isfinite(inter_area)
+        & (inter_area >= min_intersection_area)
+        & (ref_area > 0.0)
+        & (cmp_area > 0.0)
+    )
+    iou = np.zeros(inter_area.size, dtype=np.float64)
+    precision = np.zeros(inter_area.size, dtype=np.float64)
+    recall = np.zeros(inter_area.size, dtype=np.float64)
+    f1 = np.zeros(inter_area.size, dtype=np.float64)
+    overlap_ref = np.zeros(inter_area.size, dtype=np.float64)
+    overlap_cmp = np.zeros(inter_area.size, dtype=np.float64)
+    overlap_max = np.zeros(inter_area.size, dtype=np.float64)
+    centroid_overlap = ref_centroid_in_cmp | cmp_centroid_in_ref
+    ia = inter_area[valid]
+    ra = ref_area[valid]
+    ca = cmp_area[valid]
+    union_area = ra + ca - ia
+    q = np.divide(ia, union_area, out=np.zeros_like(ia), where=union_area > 0.0)
+    ovr = ia / ra
+    ovc = ia / ca
+    iou[valid] = q
+    precision[valid] = ovc
+    recall[valid] = ovr
+    overlap_ref[valid] = ovr
+    overlap_cmp[valid] = ovc
+    overlap_max[valid] = np.maximum(ovr, ovc)
+    denom = ovc + ovr
+    f1[valid] = np.divide(
+        2.0 * ovc * ovr, denom, out=np.zeros_like(denom), where=denom > 0.0
+    )
+    centroid_aux = (
+        (centroid_distance <= centroid_max_dist)
+        & centroid_overlap
+        & (iou >= centroid_min_iou)
+    )
+    keep = (
+        (iou >= pair_iou_min)
+        | (overlap_max >= containment_overlap_min)
+        | centroid_aux
+    )
+    return (
+        keep,
+        iou,
+        precision,
+        recall,
+        f1,
+        overlap_ref,
+        overlap_cmp,
+        overlap_max,
+        centroid_overlap,
+        centroid_aux,
+    )
+
+
+def _candidate_pairs_scalar_chunk(
+    ref_geoms,
+    cmp_geoms,
+    ref_centroids,
+    cmp_centroids,
+    ref_areas,
+    cmp_areas,
+    ref_ids,
+    cmp_ids,
+    tree,
+    start,
+    stop,
+):
+    """Reference-equivalent candidate pairs for ``cmp[start:stop]``."""
+    pairs = []
+    for j in range(start, stop):
+        cgeom = cmp_geoms[j]
+        for i in tree.query(cgeom, predicate="intersects"):
+            i = int(i)
+            rgeom = ref_geoms[i]
+            try:
+                inter = rgeom.intersection(cgeom)
+                ia = float(inter.area)
+            except Exception:
+                continue
+            if not math.isfinite(ia) or ia < MIN_INTERSECTION_AREA_M2:
+                continue
+            ra = float(ref_areas[i])
+            ca = float(cmp_areas[j])
+            if ra <= 0 or ca <= 0:
+                continue
+            union_area = ra + ca - ia
+            iou = ia / union_area if union_area > 0 else 0.0
+            overlap_ref = ia / ra
+            overlap_cmp = ia / ca
+            centroid_distance = float(
+                ref_centroids[i].distance(cmp_centroids[j])
+            )
+            ref_centroid_in_cmp = bool(cgeom.covers(ref_centroids[i]))
+            cmp_centroid_in_ref = bool(rgeom.covers(cmp_centroids[j]))
+            centroid_overlap = ref_centroid_in_cmp or cmp_centroid_in_ref
+            centroid_aux = (
+                centroid_distance <= CENTROID_MAX_DIST_M
+                and centroid_overlap
+                and iou >= CENTROID_MIN_IOU
+            )
+            keep = (
+                iou >= PAIR_IOU_MIN
+                or max(overlap_ref, overlap_cmp) >= CONTAINMENT_OVERLAP_MIN
+                or centroid_aux
+            )
+            if not keep:
+                continue
+            pairs.append(
+                {
+                    "ref_idx": int(i),
+                    "cmp_idx": int(j),
+                    "inter_area": ia,
+                    "ref_area": ra,
+                    "cmp_area": ca,
+                    "iou": iou,
+                    "precision": overlap_cmp,
+                    "recall": overlap_ref,
+                    "f1": _pair_f1(overlap_cmp, overlap_ref),
+                    "overlap_ref": overlap_ref,
+                    "overlap_cmp": overlap_cmp,
+                    "overlap_max": max(overlap_ref, overlap_cmp),
+                    "centroid_distance": centroid_distance,
+                    "centroid_overlap": centroid_overlap,
+                    "centroid_aux": centroid_aux,
+                    "ref_id": ref_ids[i],
+                    "cmp_id": cmp_ids[j],
+                }
+            )
+    return pairs
+
+
+def _candidate_pairs_vectorized_chunk(
+    ref_geoms,
+    cmp_geoms,
+    ref_centroids,
+    cmp_centroids,
+    ref_areas,
+    cmp_areas,
+    ref_ids,
+    cmp_ids,
+    tree,
+    start,
+    stop,
+):
+    """Vectorized chunk with a per-pair scalar fallback on GEOS failures."""
+    try:
+        return _candidate_pairs_vectorized_chunk_impl(
+            ref_geoms,
+            cmp_geoms,
+            ref_centroids,
+            cmp_centroids,
+            ref_areas,
+            cmp_areas,
+            ref_ids,
+            cmp_ids,
+            tree,
+            start,
+            stop,
+        )
+    except Exception:
+        # Some invalid geometries raise in a vectorized GEOS call where the
+        # reference loop would skip only the affected pair.  Fall back to the
+        # scalar loop for this chunk to preserve the original behavior.
+        return _candidate_pairs_scalar_chunk(
+            ref_geoms,
+            cmp_geoms,
+            ref_centroids,
+            cmp_centroids,
+            ref_areas,
+            cmp_areas,
+            ref_ids,
+            cmp_ids,
+            tree,
+            start,
+            stop,
+        )
+
+
+def _candidate_pairs_vectorized_chunk_impl(
+    ref_geoms,
+    cmp_geoms,
+    ref_centroids,
+    cmp_centroids,
+    ref_areas,
+    cmp_areas,
+    ref_ids,
+    cmp_ids,
+    tree,
+    start,
+    stop,
+):
+    """Vectorized Shapely candidate generation for ``cmp[start:stop]``."""
+    sub = cmp_geoms[start:stop]
+    found = tree.query(sub, predicate="intersects")
+    if found.size == 0:
+        return []
+    tree_idx, input_idx = found[1], found[0]
+    ref_idx = np.asarray(tree_idx, dtype=np.int64)
+    cmp_idx = np.asarray(input_idx, dtype=np.int64) + start
+    # Reference order: cmp index ascending, then STRtree result order.
+    order = np.lexsort((ref_idx, cmp_idx))
+    ref_idx = ref_idx[order]
+    cmp_idx = cmp_idx[order]
+
+    inter = shapely.intersection(ref_geoms[ref_idx], cmp_geoms[cmp_idx])
+    inter_area = np.asarray(shapely.area(inter), dtype=np.float64)
+    ref_area = ref_areas[ref_idx]
+    cmp_area = cmp_areas[cmp_idx]
+    centroid_distance = np.asarray(
+        shapely.distance(ref_centroids[ref_idx], cmp_centroids[cmp_idx]),
+        dtype=np.float64,
+    )
+    ref_centroid_in_cmp = np.asarray(
+        shapely.covers(cmp_geoms[cmp_idx], ref_centroids[ref_idx]), dtype=bool
+    )
+    cmp_centroid_in_ref = np.asarray(
+        shapely.covers(ref_geoms[ref_idx], cmp_centroids[cmp_idx]), dtype=bool
+    )
+    (
+        keep,
+        iou,
+        precision,
+        recall,
+        f1,
+        overlap_ref,
+        overlap_cmp,
+        overlap_max,
+        centroid_overlap,
+        centroid_aux,
+    ) = _metric_arrays(
+        inter_area,
+        ref_area,
+        cmp_area,
+        centroid_distance,
+        ref_centroid_in_cmp,
+        cmp_centroid_in_ref,
+    )
+    selected = np.nonzero(keep)[0]
+    pairs = []
+    for k in selected:
+        i = int(ref_idx[k])
+        j = int(cmp_idx[k])
+        ia = float(inter_area[k])
+        ra = float(ref_area[k])
+        ca = float(cmp_area[k])
+        pairs.append(
+            {
+                "ref_idx": i,
+                "cmp_idx": j,
+                "inter_area": ia,
+                "ref_area": ra,
+                "cmp_area": ca,
+                "iou": float(iou[k]),
+                "precision": float(precision[k]),
+                "recall": float(recall[k]),
+                "f1": float(f1[k]),
+                "overlap_ref": float(overlap_ref[k]),
+                "overlap_cmp": float(overlap_cmp[k]),
+                "overlap_max": float(overlap_max[k]),
+                "centroid_distance": float(centroid_distance[k]),
+                "centroid_overlap": bool(centroid_overlap[k]),
+                "centroid_aux": bool(centroid_aux[k]),
+                "ref_id": ref_ids[i],
+                "cmp_id": cmp_ids[j],
+            }
+        )
+    return pairs
+
+
+def _candidate_pairs(
+    comparison_name,
+    ref_geoms,
+    cmp_geoms,
+    ref_centroids,
+    cmp_centroids,
+    ref_areas,
+    cmp_areas,
+    ref_ids,
+    cmp_ids,
+    *,
+    n_jobs=1,
+    backend="threads",
+    show_progress=False,
+    pair_engine="auto",
+):
+    n_cmp = len(cmp_geoms)
+    tree = STRtree(ref_geoms)
+    if pair_engine == "auto":
+        pair_engine = "vectorized" if n_cmp >= 512 else "scalar"
+    if pair_engine not in ("scalar", "vectorized"):
+        raise ValueError("pair_engine must be 'auto', 'scalar', or 'vectorized'")
+
+    n_jobs = max(1, int(n_jobs or 1))
+    chunk_size = max(256, int(math.ceil(n_cmp / max(1, n_jobs * 4))))
+    chunks = [
+        (start, min(start + chunk_size, n_cmp))
+        for start in range(0, n_cmp, chunk_size)
+    ]
+    chunk_fn = (
+        _candidate_pairs_scalar_chunk
+        if pair_engine == "scalar"
+        else _candidate_pairs_vectorized_chunk
+    )
+    args = (
+        ref_geoms,
+        cmp_geoms,
+        ref_centroids,
+        cmp_centroids,
+        ref_areas,
+        cmp_areas,
+        ref_ids,
+        cmp_ids,
+        tree,
+    )
+
+    progress = (
+        tqdm(total=n_cmp, desc=f"match {comparison_name}", unit="bldg", smoothing=0.1)
+        if show_progress and tqdm is not None
+        else None
+    )
+    try:
+        if n_jobs == 1:
+            pieces = []
+            for start, stop in chunks:
+                piece = chunk_fn(*args, start, stop)
+                pieces.append(piece)
+                if progress is not None:
+                    progress.update(stop - start)
+            pairs = [pair for piece in pieces for pair in piece]
+        else:
+            # GEOS releases the GIL for the vectorized calls used here, so
+            # threads avoid pickling hundreds of thousands of geometries.
+            results = [None] * len(chunks)
+            with ThreadPoolExecutor(max_workers=n_jobs) as pool:
+                futures = {
+                    pool.submit(chunk_fn, *args, start, stop): position
+                    for position, (start, stop) in enumerate(chunks)
+                }
+                for future in as_completed(futures):
+                    position = futures[future]
+                    start, stop = chunks[position]
+                    results[position] = future.result()
+                    if progress is not None:
+                        progress.update(stop - start)
+            pairs = [pair for piece in results for pair in piece]
+    finally:
+        if progress is not None:
+            progress.close()
+    return pairs
+
+
+def compare_datasets(
+    ref,
+    cmp,
+    comparison_name,
+    height_mode="50p",
+    *,
+    n_jobs=1,
+    backend="threads",
+    show_progress=False,
+    engine="fast",
+    pair_engine="auto",
+):
+    """Match compared polygons to 3DBAG reference buildings and compute metrics.
+
+    Parameters
+    ----------
+    engine:
+        ``"fast"`` (default) uses the optimized CPU engine.  ``"reference"``
+        runs the original implementation verbatim and is used by the
+        equivalence tests and the notebook benchmark.
+    n_jobs / backend:
+        CPU parallelism for candidate generation.  Matching uses threads
+        because GEOS releases the GIL and geometry arrays are shared without
+        pickling; ``backend`` is accepted for API symmetry.
+    show_progress:
+        Attach tqdm progress bars (completed buildings / completed groups).
+    pair_engine:
+        ``"auto"`` selects vectorized Shapely calls for datasets with at least
+        512 compared polygons and the scalar path otherwise.
+    """
+    if height_mode not in ("50p", "max"):
+        raise ValueError("height_mode must be '50p' or 'max'.")
+    if backend not in ("threads", "processes"):
+        raise ValueError("backend must be 'threads' or 'processes'")
+    if engine == "reference":
+        return _compare_datasets_reference(ref, cmp, comparison_name, height_mode)
+    if engine != "fast":
+        raise ValueError("engine must be 'fast' or 'reference'")
+
+    ref = ref.reset_index(drop=True).copy()
+    cmp = cmp.reset_index(drop=True).copy()
+    if height_mode == "max":
+        ref["height_3dbag_m"] = ref["height_3dbag_max_m"]
+        ref["height_3dbag_method"] = ref["height_3dbag_max_definition"]
+        ref["height_3dbag_definition"] = ref["height_3dbag_max_definition"]
+        cmp["height_compared_m"] = cmp["height_compared_max_m"]
+        if "height_compared_definition" in cmp.columns:
+            cmp["height_compared_method"] = cmp["height_compared_definition"]
+    ref = ref[ref.geometry.notna() & ~ref.geometry.is_empty].copy()
+    cmp = cmp[cmp.geometry.notna() & ~cmp.geometry.is_empty].copy()
+    ref = ref[ref.geometry.area >= MIN_BUILDING_AREA_M2].reset_index(drop=True)
+    cmp = cmp[cmp.geometry.area >= MIN_BUILDING_AREA_M2].reset_index(drop=True)
+    if ref.empty or cmp.empty:
+        raise RuntimeError(f"{comparison_name}: empty reference or compared dataset.")
+
+    log(
+        f"Building overlap graph for {comparison_name}: {len(ref)} reference x {len(cmp)} compared ..."
+    )
+    ref_geoms = ref.geometry.values
+    cmp_geoms = cmp.geometry.values
+    ref_centroids = ref.geometry.centroid.values
+    cmp_centroids = cmp.geometry.centroid.values
+    ref_areas = np.asarray(shapely.area(ref_geoms), dtype=np.float64)
+    cmp_areas = np.asarray(shapely.area(cmp_geoms), dtype=np.float64)
+    ref_ids = (
+        ref["ref_id"].to_numpy()
+        if "ref_id" in ref.columns
+        else np.full(len(ref), None, dtype=object)
+    )
+    cmp_ids = (
+        cmp["cmp_id"].to_numpy()
+        if "cmp_id" in cmp.columns
+        else np.full(len(cmp), None, dtype=object)
+    )
+
+    ref_h = _numeric_array(ref, "height_3dbag_m")
+    ref_w = _numeric_array(ref, "ref_area_m2")
+    cmp_h = _numeric_array(cmp, "height_compared_m")
+
+    pairs = _candidate_pairs(
+        comparison_name,
+        ref_geoms,
+        cmp_geoms,
+        ref_centroids,
+        cmp_centroids,
+        ref_areas,
+        cmp_areas,
+        ref_ids,
+        cmp_ids,
+        n_jobs=n_jobs,
+        backend=backend,
+        show_progress=show_progress,
+        pair_engine=pair_engine,
+    )
+    log(f"  candidate overlap pairs: {len(pairs)}")
+    if not pairs:
+        log(
+            f"WARNING: {comparison_name}: no overlap pairs passed the matching thresholds. "
+            "All reference buildings will be exported as false negatives and all compared "
+            "polygons as false positives."
+        )
+
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            parent[x], x = root, parent[x]
+        return root
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for pair in pairs:
+        union(("r", pair["ref_idx"]), ("c", pair["cmp_idx"]))
+
+    comps = defaultdict(lambda: {"refs": set(), "cmps": set(), "pairs": []})
+    for pair in pairs:
+        root = find(("r", pair["ref_idx"]))
+        comp = comps[root]
+        comp["refs"].add(pair["ref_idx"])
+        comp["cmps"].add(pair["cmp_idx"])
+        comp["pairs"].append(pair)
+
+    pairs_by_ref = defaultdict(list)
+    pairs_by_cmp = defaultdict(list)
+    for pair in pairs:
+        pairs_by_ref[pair["ref_idx"]].append(pair)
+        pairs_by_cmp[pair["cmp_idx"]].append(pair)
+
+    ref_columns = _ColumnStore(ref, _REF_COLUMNS)
+    cmp_columns = _ColumnStore(cmp, _CMP_COLUMNS)
+
+    matched_ref = set()
+    matched_cmp = set()
+    matched_records = []
+    group_rows = []
+    group_counter = 0
+    low_quality_groups = 0
+
+    group_iter = comps.values()
+    if show_progress and tqdm is not None:
+        group_iter = tqdm(
+            group_iter,
+            total=len(comps),
+            desc=f"groups {comparison_name}",
+            unit="group",
+            smoothing=0.1,
+        )
+    for comp in group_iter:
+        refs = sorted(comp["refs"])
+        cmps = sorted(comp["cmps"])
+        group_pairs = comp["pairs"]
+        if not refs or not cmps:
+            continue
+        if len(refs) == 1 and len(cmps) == 1:
+            # A 1:1 group is exactly its single pair: no unary_union and no
+            # second intersection are needed.  The formulas are unchanged.
+            pair = group_pairs[0]
+            group_iou = pair["iou"]
+            group_precision = pair["precision"]
+            group_recall = pair["recall"]
+            group_f1 = _pair_f1(group_precision, group_recall)
+        else:
+            u_ref = unary_union([ref_geoms[i] for i in refs])
+            u_cmp = unary_union([cmp_geoms[j] for j in cmps])
+            try:
+                inter = u_ref.intersection(u_cmp)
+                inter_area = float(inter.area)
+            except Exception:
+                inter_area = 0.0
+            union_area = float(u_ref.area) + float(u_cmp.area) - inter_area
+            group_iou = inter_area / union_area if union_area > 0 else 0.0
+            group_precision = inter_area / float(u_cmp.area) if u_cmp.area > 0 else 0.0
+            group_recall = inter_area / float(u_ref.area) if u_ref.area > 0 else 0.0
+            group_f1 = _pair_f1(group_precision, group_recall)
+        best_pair = max(
+            group_pairs, key=lambda p: (p["iou"], -p["centroid_distance"])
+        )
+        max_containment = max(p["overlap_max"] for p in group_pairs)
+        any_centroid_aux = any(p["centroid_aux"] for p in group_pairs)
+        if best_pair["iou"] >= PAIR_IOU_MIN:
+            match_method = "max_iou"
+        elif max_containment >= CONTAINMENT_OVERLAP_MIN:
+            match_method = "overlap_containment"
+        elif any_centroid_aux:
+            match_method = "centroid_auxiliary"
+        else:
+            match_method = "component"
+        low_quality = (
+            group_iou < IOU_FN_THRESHOLD
+            and max_containment < CONTAINMENT_OVERLAP_MIN
+        )
+        if low_quality:
+            low_quality_groups += 1
+
+        group_counter += 1
+        group_id = f"{comparison_name}_G{group_counter:05d}"
+        category = _category_for_counts(len(refs), len(cmps))
+        meta = CATEGORY_META[category]
+
+        h_ref_group = (
+            _weighted_mean_one(ref_h[refs[0]], ref_w[refs[0]])
+            if len(refs) == 1
+            else _weighted_mean_arrays(ref_h[refs], ref_w[refs])
+        )
+        if len(cmps) == 1:
+            cmp_w = [group_pairs[0]["inter_area"]]
+            if cmp_w[0] <= 0:
+                cmp_w = [float(cmp_areas[cmps[0]])]
+        else:
+            cmp_w = []
+            for j in cmps:
+                try:
+                    w = float(cmp_geoms[j].intersection(u_ref).area)
+                except Exception:
+                    w = 0.0
+                cmp_w.append(w if w > 0 else float(cmp_areas[j]))
+        h_cmp_group = (
+            _weighted_mean_one(cmp_h[cmps[0]], cmp_w[0])
+            if len(cmps) == 1
+            else _weighted_mean_arrays(
+                cmp_h[cmps], np.asarray(cmp_w, dtype=float)
+            )
+        )
+        if h_ref_group is not None and h_cmp_group is not None and h_ref_group > 0:
+            group_diff = h_cmp_group - h_ref_group
+            group_abs = abs(group_diff)
+            group_sq = group_diff * group_diff
+            group_pct = 100.0 * group_diff / h_ref_group
+        else:
+            group_diff = group_abs = group_sq = group_pct = None
+
+        group_rows.append(
+            {
+                "comparison": comparison_name,
+                "group_id": group_id,
+                "match_category": category,
+                "match_category_label": meta["label"],
+                "qgis_color": meta["color"],
+                "n_3dbag_in_group": len(refs),
+                "n_compared_in_group": len(cmps),
+                "ref_ids": ";".join(
+                    str(_row_value(ref_columns, "ref_id", i)) for i in refs
+                ),
+                "cmp_ids": ";".join(
+                    str(_row_value(cmp_columns, "cmp_id", j)) for j in cmps
+                ),
+                "polygon_iou": group_iou,
+                "f1_score": group_f1,
+                "precision": group_precision,
+                "recall": group_recall,
+                "group_iou": group_iou,
+                "group_f1": group_f1,
+                "group_precision": group_precision,
+                "group_recall": group_recall,
+                "match_method": match_method,
+                "low_quality_match": bool(low_quality),
+                "height_3dbag_group_m": h_ref_group,
+                "height_compared_group_m": h_cmp_group,
+                "height_diff_group_m": group_diff,
+                "height_abs_error_group_m": group_abs,
+                "height_sq_error_group_m2": group_sq,
+                "height_diff_group_pct": group_pct,
+            }
+        )
+
+        for i in refs:
+            rgeom = ref_geoms[i]
+            ref_pairs = pairs_by_ref[i]
+            ref_best = max(
+                ref_pairs, key=lambda p: (p["iou"], -p["centroid_distance"])
+            )
+            if len(cmps) == 1:
+                h = to_float(
+                    _row_value(cmp_columns, "height_compared_m", cmps[0])
+                )
+                valid_cmp_parts = []
+                valid_cmp_weights = []
+                if h is not None and math.isfinite(h) and h > 0:
+                    w = float(ref_best["inter_area"])
+                    if w > 0:
+                        valid_cmp_parts.append(h)
+                        valid_cmp_weights.append(w)
+            else:
+                valid_cmp_parts = []
+                valid_cmp_weights = []
+                for j in cmps:
+                    h = to_float(
+                        _row_value(cmp_columns, "height_compared_m", j)
+                    )
+                    if h is None or not math.isfinite(h) or h <= 0:
+                        continue
+                    try:
+                        w = float(rgeom.intersection(cmp_geoms[j]).area)
+                    except Exception:
+                        w = 0.0
+                    if w <= 0:
+                        continue
+                    valid_cmp_parts.append(h)
+                    valid_cmp_weights.append(w)
+            h_cmp_assigned = None
+            if valid_cmp_weights:
+                h_cmp_assigned = float(
+                    sum(h * w for h, w in zip(valid_cmp_parts, valid_cmp_weights))
+                    / sum(valid_cmp_weights)
+                )
+            elif h_cmp_group is not None:
+                h_cmp_assigned = h_cmp_group
+            h_ref_own = to_float(
+                _row_value(ref_columns, "height_3dbag_m", i)
+            )
+            rec = _ref_base(_ColumnRow(ref_columns.data, i), i, comparison_name)
+            rec.update(
+                _cmp_base(
+                    _ColumnRow(cmp_columns.data, ref_best["cmp_idx"]),
+                    ref_best["cmp_idx"],
+                    comparison_name,
+                )
+            )
+            rec.update(_pair_metrics(ref_best))
+            rec.update(
+                {
+                    "cmp_metadata_scope": "best_pair",
+                    "cmp_group_area_m2": float(sum(cmp_areas[j] for j in cmps)),
+                    "cmp_group_part_count": int(
+                        sum(
+                            int(
+                                _row_value(cmp_columns, "n_parts_cmp", j) or 1
+                            )
+                            for j in cmps
+                        )
+                    ),
+                    "group_id": group_id,
+                    "n_3dbag_in_group": len(refs),
+                    "n_compared_in_group": len(cmps),
+                    "cmp_ids": ";".join(
+                        str(_row_value(cmp_columns, "cmp_id", j)) for j in cmps
+                    ),
+                    "cmp_id_best": ref_best["cmp_id"],
+                    "match_category": category,
+                    "match_category_label": meta["label"],
+                    "qgis_color": meta["color"],
+                    "segmentation_scope": (
+                        "pair" if len(refs) == 1 and len(cmps) == 1 else "group"
+                    ),
+                    "polygon_iou": group_iou,
+                    "f1_score": group_f1,
+                    "precision": group_precision,
+                    "recall": group_recall,
+                    "group_iou": group_iou,
+                    "group_f1": group_f1,
+                    "group_precision": group_precision,
+                    "group_recall": group_recall,
+                    "match_method": match_method,
+                    "match_quality": "low" if low_quality else "normal",
+                    "centroid_distance_m": ref_best["centroid_distance"],
+                    "centroid_overlap": bool(ref_best["centroid_overlap"]),
+                    "centroid_auxiliary_used": bool(ref_best["centroid_aux"]),
+                    "height_compared_m": h_cmp_assigned,
+                    "height_compared_group_m": h_cmp_group,
+                    "height_3dbag_group_m": h_ref_group,
+                    "cmp_height_polygon_count": len(valid_cmp_parts),
+                    "is_matched": True,
+                    "is_false_negative": False,
+                    "is_false_positive": False,
+                    "low_quality_match": bool(low_quality),
+                }
+            )
+            rec.update(_height_metrics(h_ref_own, h_cmp_assigned))
+            matched_records.append(rec)
+
+        matched_ref.update(refs)
+        matched_cmp.update(cmps)
+
+    fn_records = []
+    ref_iterator = range(len(ref))
+    if show_progress and tqdm is not None:
+        ref_iterator = tqdm(
+            ref_iterator, total=len(ref), desc="false negatives", unit="bldg"
+        )
+    for i in ref_iterator:
+        if i in matched_ref:
+            continue
+        ref_pairs = pairs_by_ref.get(i, [])
+        best_pair = (
+            max(ref_pairs, key=lambda p: (p["iou"], -p["centroid_distance"]))
+            if ref_pairs
+            else None
+        )
+        fn_records.append(
+            _fn_record(
+                _ColumnRow(ref_columns.data, i), i, comparison_name, best_pair
+            )
+        )
+
+    fp_records = []
+    cmp_iterator = range(len(cmp))
+    if show_progress and tqdm is not None:
+        cmp_iterator = tqdm(
+            cmp_iterator, total=len(cmp), desc="false positives", unit="bldg"
+        )
+    for j in cmp_iterator:
+        if j in matched_cmp:
+            continue
+        cmp_pairs = pairs_by_cmp.get(j, [])
+        best_pair = (
+            max(cmp_pairs, key=lambda p: (p["iou"], -p["centroid_distance"]))
+            if cmp_pairs
+            else None
+        )
+        fp_records.append(
+            _fp_record(
+                _ColumnRow(cmp_columns.data, j), j, comparison_name, best_pair
+            )
+        )
+
+    main_records = matched_records + fn_records
+    main = gpd.GeoDataFrame(
+        pd.DataFrame(main_records),
+        geometry=[ref_geoms[int(r["ref_index"])] for r in main_records],
+        crs=WORK_CRS,
+    )
+    main = main.sort_values("ref_id").reset_index(drop=True)
+    if fp_records:
+        fp = gpd.GeoDataFrame(
+            pd.DataFrame(fp_records),
+            geometry=[cmp_geoms[int(r["cmp_index"])] for r in fp_records],
+            crs=WORK_CRS,
+        )
+        fp = fp.sort_values("cmp_id").reset_index(drop=True)
+    else:
+        fp = gpd.GeoDataFrame(
+            {
+                "cmp_id": pd.Series(dtype="object"),
+                "match_category": pd.Series(dtype="object"),
+                "qgis_color": pd.Series(dtype="object"),
+                "is_false_positive": pd.Series(dtype="bool"),
+            },
+            geometry=[],
+            crs=WORK_CRS,
+        )
+    groups = pd.DataFrame(group_rows)
+
+    category_counts = (
+        groups["match_category"].value_counts().to_dict() if not groups.empty else {}
+    )
+    matched_groups = len(groups)
+    matched_ref_count = len(matched_ref)
+    matched_cmp_count = len(matched_cmp)
+    fn_count = len(fn_records)
+    fp_count = len(fp_records)
+
+    seg_stats = {}
+    for col in ("group_iou", "group_f1", "group_precision", "group_recall"):
+        if not groups.empty and col in groups.columns:
+            seg_stats[f"mean_{col}"] = float(
+                pd.to_numeric(groups[col], errors="coerce").mean()
+            )
+        else:
+            seg_stats[f"mean_{col}"] = None
+
+    valid_groups = (
+        groups[
+            groups["height_3dbag_group_m"].notna()
+            & groups["height_compared_group_m"].notna()
+            & (pd.to_numeric(groups["height_3dbag_group_m"], errors="coerce") > 0)
+        ].copy()
+        if not groups.empty
+        else pd.DataFrame()
+    )
+    if not valid_groups.empty:
+        err = pd.to_numeric(
+            valid_groups["height_compared_group_m"], errors="coerce"
+        ) - pd.to_numeric(valid_groups["height_3dbag_group_m"], errors="coerce")
+        abs_err = err.abs()
+        height_mae = float(abs_err.mean())
+        height_rmse = float(math.sqrt(float((err * err).mean())))
+        h_ref_valid = pd.to_numeric(
+            valid_groups["height_3dbag_group_m"], errors="coerce"
+        )
+        height_mape = float((abs_err / h_ref_valid * 100.0).mean())
+        height_n = int(len(valid_groups))
+    else:
+        height_mae = height_rmse = height_mape = None
+        height_n = 0
+
+    counts = {
+        "height_mode": height_mode,
+        "no_overlap_pairs": int(len(pairs) == 0),
+        "reference_count": int(len(ref)),
+        "compared_count": int(len(cmp)),
+        "matched_reference_count": int(matched_ref_count),
+        "matched_compared_count": int(matched_cmp_count),
+        "matched_group_count": int(matched_groups),
+        "false_negative_count": int(fn_count),
+        "false_positive_count": int(fp_count),
+        "building_count_error": int(len(cmp) - len(ref)),
+        "building_count_error_pct": (
+            100.0 * (len(cmp) - len(ref)) / len(ref) if len(ref) > 0 else None
+        ),
+        "groups_1to1": int(category_counts.get("matched_1to1", 0)),
+        "groups_many_to_one": int(
+            category_counts.get("many_to_one_3dbag_to_compared", 0)
+        ),
+        "groups_one_to_many": int(
+            category_counts.get("one_to_many_3dbag_to_compared", 0)
+        ),
+        "groups_many_to_many": int(category_counts.get("many_to_many", 0)),
+        "ref_features_many_to_one": int(
+            groups.loc[
+                groups["match_category"] == "many_to_one_3dbag_to_compared",
+                "n_3dbag_in_group",
+            ].sum()
+        )
+        if not groups.empty
+        else 0,
+        "cmp_features_many_to_one": int(
+            groups.loc[
+                groups["match_category"] == "many_to_one_3dbag_to_compared",
+                "n_compared_in_group",
+            ].sum()
+        )
+        if not groups.empty
+        else 0,
+        "ref_features_one_to_many": int(
+            groups.loc[
+                groups["match_category"] == "one_to_many_3dbag_to_compared",
+                "n_3dbag_in_group",
+            ].sum()
+        )
+        if not groups.empty
+        else 0,
+        "cmp_features_one_to_many": int(
+            groups.loc[
+                groups["match_category"] == "one_to_many_3dbag_to_compared",
+                "n_compared_in_group",
+            ].sum()
+        )
+        if not groups.empty
+        else 0,
+        "ref_features_many_to_many": int(
+            groups.loc[
+                groups["match_category"] == "many_to_many", "n_3dbag_in_group"
+            ].sum()
+        )
+        if not groups.empty
+        else 0,
+        "cmp_features_many_to_many": int(
+            groups.loc[
+                groups["match_category"] == "many_to_many", "n_compared_in_group"
+            ].sum()
+        )
+        if not groups.empty
+        else 0,
+        "low_quality_group_count": int(low_quality_groups),
+        "height_group_count": int(height_n),
+        "height_mae_m": height_mae,
+        "height_rmse_m": height_rmse,
+        "height_mape_pct": height_mape,
+    }
+    counts.update(seg_stats)
+    log(
+        f"{comparison_name}: matched {matched_ref_count}/{len(ref)} 3DBAG buildings, "
+        f"FN={fn_count}, FP={fp_count}, groups={matched_groups} "
+        f"(1:1={counts['groups_1to1']}, N:1={counts['groups_many_to_one']}, "
+        f"1:N={counts['groups_one_to_many']}, N:N={counts['groups_many_to_many']})."
+    )
+    return {
+        "comparison": comparison_name,
+        "reference": ref,
+        "compared": cmp,
+        "main": main,
+        "false_positives": fp,
+        "groups": groups,
+        "counts": counts,
+        "pairs": pairs,
+    }
+
 
 REQUIRED_MAIN_PROPERTIES = [
     "comparison",
