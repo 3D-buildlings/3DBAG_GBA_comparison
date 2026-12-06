@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Netherlands building downloader - GBA + 3DBAG</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <aside id="sidebar">
+    <header>
+      <h1>Netherlands building downloader</h1>
+      <p class="subtitle">GlobalBuildingAtlas (GBA LoD1) and 3DBAG (LoD1.2) footprints and heights</p>
+    </header>
+
+    <section class="card">
+      <label class="field">
+        <span>Grid granularity</span>
+        <select id="level-select" aria-label="Grid granularity"></select>
+      </label>
+      <p class="hint" id="level-hint">Auto follows the map zoom. Click tiles to select them.</p>
+      <p class="hint" id="grid-info"></p>
+      <p class="status error warn" id="grid-error" hidden></p>
+
+      <dl class="stats">
+        <div><dt>Selected tiles</dt><dd id="stat-tiles">0</dd></div>
+        <div><dt>Area</dt><dd id="stat-area">0.0 km&sup2;</dd></div>
+      </dl>
+      <p class="extent" id="stat-extent">No selection</p>
+
+      <div class="actions">
+        <button id="clear-btn" class="secondary" type="button" disabled>Clear selection</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Download</h2>
+      <div class="download-buttons">
+        <button id="download-gba" type="button" disabled>Download GBA</button>
+        <button id="download-3dbag" type="button" disabled>Download 3DBAG</button>
+        <button id="download-both" type="button" class="secondary" disabled>Download both (ZIP)</button>
+      </div>
+      <div class="progress-wrap" id="progress-wrap" hidden>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-bar-role">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+        <p class="status" id="status-message" aria-live="polite">Idle</p>
+      </div>
+      <p class="status error" id="status-error" hidden></p>
+      <p class="status ok" id="status-result" hidden></p>
+      <p class="hint" id="limit-hint"></p>
+    </section>
+
+    <section class="card small">
+      <h2>Output</h2>
+      <ul class="plain">
+        <li><code>gba.geojson</code> - GBA LoD1 footprints, <code>height</code> attribute</li>
+        <li><code>3dbag.geojson</code> - 3DBAG LoD1.2 footprints, <code>b3_h_70p - b3_h_maaiveld</code></li>
+        <li>Same property schema, same CRS (<span id="crs-label">EPSG:28992</span>), 2D polygons</li>
+      </ul>
+      <p class="hint">
+        GBA data: CC BY-NC 4.0, GlobalBuildingAtlas (TUM).
+        3DBAG data: CC BY 4.0, TU Delft / 3DGI.
+        Boundary: PDOK / Kadaster.
+      </p>
+    </section>
+  </aside>
+
+  <main id="map" aria-label="Interactive map of the Netherlands"></main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -23,6 +23,11 @@ validation/notebook_out/
 validation/notebook_work/
 !validation/data/
 !validation/data/*.geojson
+
+# interactive downloader: the small boundary file is part of the app,
+# downloaded results are not
+!app/backend/data/netherlands_boundary.geojson
+app/output/
 SKILL
 out
-data
+/data
