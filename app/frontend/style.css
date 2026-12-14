@@ -91,6 +91,31 @@ select {
   font-size: 14px;
 }
 
+input[type="file"] {
+  width: 100%;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+input[type="file"]::file-selector-button {
+  margin-right: 8px;
+  padding: 7px 9px;
+  border: 1px solid rgba(148, 163, 184, 0.45);
+  border-radius: 7px;
+  background: #0b1220;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.boundary-field {
+  margin-top: 14px;
+}
+
+.boundary-actions {
+  margin-top: 8px;
+}
+
 select:focus,
 button:focus-visible {
   outline: 2px solid var(--accent);

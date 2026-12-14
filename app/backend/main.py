@@ -10,6 +10,7 @@ The app serves the Leaflet frontend in ``app/frontend`` and exposes:
 * ``GET  /api/boundary``          simplified Netherlands outline
 * ``GET  /api/tiles``             tiles of one level inside a viewport
 * ``POST /api/tiles/convert``     retarget a selection to another level
+* ``POST /api/tiles/from-boundary`` preview tiles intersecting uploaded GeoJSON
 * ``POST /api/downloads``         start a download job
 * ``GET  /api/downloads/{id}``    job status / progress
 * ``GET  /api/downloads/{id}/file`` download the finished GeoJSON or ZIP
@@ -44,6 +45,7 @@ class Job:
     id: str
     source: str
     tile_ids: list[str]
+    boundary_geojson: dict | None = None
     status: str = "queued"
     progress: int = 0
     message: str = "Queued"
@@ -62,7 +64,13 @@ EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="download")
 class DownloadRequest(BaseModel):
     source: Literal["gba", "3dbag", "both"]
     tiles: list[str] = Field(min_length=1, max_length=config.MAX_TILES_PER_DOWNLOAD)
+    boundary_geojson: dict | None = None
     crs: str | None = None
+
+
+class BoundaryTilesRequest(BaseModel):
+    level: int = Field(ge=0, le=len(config.TILE_LEVELS) - 1)
+    geojson: dict
 
 
 class ConvertRequest(BaseModel):
@@ -117,12 +125,14 @@ def _cleanup_old_jobs() -> None:
                 shutil.rmtree(job.directory, ignore_errors=True)
 
 
-def _validate_selection(tile_ids: list[str]) -> list:
+def _validate_selection(tile_ids: list[str], boundary_geojson: dict | None = None) -> list:
     unique_ids = list(dict.fromkeys(tile_ids))
     tiles = []
     unknown = []
     for tile_id in unique_ids:
-        tile = grid.tile_from_id(tile_id)
+        tile = grid.tile_from_id(
+            tile_id, include_slivers=boundary_geojson is not None
+        )
         if tile is None:
             unknown.append(tile_id)
         else:
@@ -132,6 +142,16 @@ def _validate_selection(tile_ids: list[str]) -> list:
             status_code=400,
             detail="Unknown tile id(s): " + ", ".join(unknown[:10]),
         )
+    if boundary_geojson is not None:
+        try:
+            tiles = grid.clip_tiles_to_boundary(tiles, boundary_geojson)
+        except grid.GridError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not tiles:
+            raise HTTPException(
+                status_code=400,
+                detail="The GeoJSON boundary does not overlap the selected tiles.",
+            )
     area = sum(tile.area_km2 for tile in tiles)
     if area > config.MAX_SELECTED_AREA_KM2:
         raise HTTPException(
@@ -149,8 +169,7 @@ def _run_job(job_id: str) -> None:
     job = JOBS[job_id]
     source = job.source
     crs = (job.result or {}).get("crs", config.output_crs())
-    tiles = [grid.tile_from_id(tile_id) for tile_id in job.tile_ids]
-    tiles = [tile for tile in tiles if tile is not None]
+    tiles = _validate_selection(job.tile_ids, job.boundary_geojson)
     directory = job.directory
     try:
         assert directory is not None
@@ -362,6 +381,44 @@ def api_convert(payload: ConvertRequest) -> dict:
     }
 
 
+@app.post("/api/tiles/from-boundary")
+def api_tiles_from_boundary(payload: BoundaryTilesRequest) -> dict:
+    try:
+        tiles, boundary = grid.tiles_for_boundary(payload.level, payload.geojson)
+    except grid.GridError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not tiles:
+        raise HTTPException(
+            status_code=400,
+            detail="The GeoJSON boundary contains no downloadable area in the Netherlands.",
+        )
+    if len(tiles) > config.MAX_TILES_PER_DOWNLOAD:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"The boundary intersects {len(tiles)} tiles at this granularity; "
+                f"the per-download limit is {config.MAX_TILES_PER_DOWNLOAD}. "
+                "Choose a coarser granularity or a smaller boundary."
+            ),
+        )
+    area = round(sum(tile.area_km2 for tile in tiles), 3)
+    if area > config.MAX_SELECTED_AREA_KM2:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"The boundary covers {area:.1f} km2, above the "
+                f"{config.MAX_SELECTED_AREA_KM2:.0f} km2 limit."
+            ),
+        )
+    return {
+        "level": payload.level,
+        "count": len(tiles),
+        "area_km2": area,
+        "boundary": grid.geometry_feature(boundary),
+        "tiles": [grid.tile_feature(tile) for tile in tiles],
+    }
+
+
 @app.post("/api/downloads", status_code=202)
 def api_create_download(payload: DownloadRequest) -> dict:
     _cleanup_old_jobs()
@@ -372,12 +429,13 @@ def api_create_download(payload: DownloadRequest) -> dict:
             detail=f"Unsupported output CRS {crs}; use one of "
             + ", ".join(sorted(config.SUPPORTED_OUTPUT_CRS)),
         )
-    tiles = _validate_selection(payload.tiles)
+    tiles = _validate_selection(payload.tiles, payload.boundary_geojson)
     job_id = uuid.uuid4().hex[:12]
     job = Job(
         id=job_id,
         source=payload.source,
         tile_ids=[tile.id for tile in tiles],
+        boundary_geojson=payload.boundary_geojson,
         result={"crs": crs},
         directory=config.OUTPUT_DIR / job_id,
     )

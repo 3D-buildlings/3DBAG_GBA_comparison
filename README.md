@@ -57,7 +57,7 @@ flowchart TD
 |---|---|
 | `app/backend/main.py` | FastAPI routes, job queue, progress, file serving |
 | `app/backend/config.py` | grid levels, limits, service URLs, output CRS |
-| `app/backend/grid.py` | Netherlands boundary, nested metric grid, tile lookup/conversion |
+| `app/backend/grid.py` | Netherlands boundary, nested metric grid, GeoJSON boundary parsing and tile lookup/conversion |
 | `app/backend/gba.py` | GBA session + WFS retrieval, filtering, de-duplication |
 | `app/backend/tdbag.py` | 3DBAG WFS retrieval, pagination, filtering, de-duplication |
 | `app/backend/geojson_utils.py` | common schema, height standardization, GeoJSON writer |
@@ -67,7 +67,8 @@ flowchart TD
 Downloads run in a single-worker thread pool and expose a pollable job:
 
 ```
-POST /api/downloads            {source: "gba"|"3dbag"|"both", tiles: [...], crs?: "EPSG:28992"}
+POST /api/tiles/from-boundary   {level: 0-4, geojson: {...}}
+POST /api/downloads            {source: "gba"|"3dbag"|"both", tiles: [...], boundary_geojson?: {...}, crs?: "EPSG:28992"}
 GET  /api/downloads/{id}        status, progress (0-100), message, error, result
 GET  /api/downloads/{id}/file?source=gba|3dbag|zip
 ```
@@ -116,7 +117,12 @@ responsive at every level. Selection behaviour:
 - if a manually chosen granularity would need too many tiles for the current
   map scale, the previous level is restored and the UI asks to zoom in instead
   of leaving an empty map;
-- limits per download: 30 tiles, 64 km², 120 000 buildings per source.
+- upload a Polygon or MultiPolygon GeoJSON to select its intersecting area;
+  coordinates default to WGS84, and a declared GeoJSON CRS is honored;
+  the boundary is clipped to Dutch land and downloads include footprints that
+  intersect it;
+- limits per download: 100 tiles (up to 6 400 km² at the coarsest grid),
+  500 000 buildings per source.
 
 ### GBA retrieval
 
@@ -206,8 +212,8 @@ downloaded files can be loaded by `run_pipeline.py`
 
 Coordinates are written with 2 decimals in EPSG:28992 (1 cm) and 6 decimals in
 EPSG:4326 (~0.1 m). Geometries are valid, 2D, polygonal, and never clipped to
-tile edges (a footprint that crosses a tile boundary is kept whole and appears
-once).
+tile or uploaded-boundary edges (intersecting footprints are kept whole and
+appear once).
 
 ### Building-height definitions
 
@@ -235,10 +241,12 @@ absolute roof elevation alone is never used as building height.
 
 ### Download workflow
 
-1. The user selects tiles; the frontend posts their ids and the chosen output
-   CRS.
+1. The user selects map tiles or uploads a GeoJSON boundary. Boundary uploads
+   are intersected with Dutch land and split into the chosen grid level; the
+   frontend posts the resulting tile ids, boundary, and output CRS.
 2. The backend re-derives each tile from its id (client geometry is ignored),
-   rejects unknown tiles, and enforces the tile/area limits.
+   clips it to the uploaded boundary when present, rejects unknown tiles, and
+   enforces the tile/area limits.
 3. One job is queued (single worker). Progress moves through "fetching tile
    n/m", "standardizing", "writing" and is polled by the frontend every 600 ms.
 4. Each source is fetched per tile, filtered to the clipped tile, de-duplicated
@@ -315,7 +323,7 @@ tool that honours the `crs` member can open them.
   is the public viewer WFS. For reproducible archives, keep the downloaded
   files and their `stats` block.
 - GBA asks that its viewer service not be used for bulk extraction; the app is
-  deliberately limited to small selections (30 tiles / 64 km²).
+  limited to 100 tiles and 500 000 buildings per source per download.
   GBA data is **CC BY-NC 4.0**: non-commercial use only.
 - The GBA viewer session is mandatory and allows 200 WFS requests per token;
   the backend refreshes it automatically and downloads are serialized.

@@ -8,6 +8,8 @@
     level: 0,
     tiles: new Map(),
     selection: new Map(),
+    boundaryGeoJSON: null,
+    boundaryTiles: new Map(),
     busy: false,
     tileSeq: 0,
     ready: false,
@@ -38,6 +40,17 @@
       opacity: 0.8,
       fill: false,
       dashArray: '6 4',
+    },
+  }).addTo(map);
+
+  const uploadedBoundaryLayer = L.geoJSON(null, {
+    interactive: false,
+    style: {
+      color: '#0f766e',
+      weight: 3,
+      opacity: 0.95,
+      fillColor: '#14b8a6',
+      fillOpacity: 0.12,
     },
   }).addTo(map);
 
@@ -166,10 +179,18 @@
     el('download-3dbag').disabled = disabled;
     el('download-both').disabled = disabled;
     el('clear-btn').disabled = !tiles.length || state.busy;
+    el('clear-boundary').disabled = !state.boundaryGeoJSON || state.busy;
+    el('boundary-file').disabled = state.busy;
   }
 
   function toggleTile(id) {
-    const tile = state.tiles.get(id) || state.selection.get(id);
+    if (state.boundaryGeoJSON && !state.boundaryTiles.has(id)) {
+      showGridMessage(
+        'This tile is outside the uploaded boundary. Clear the boundary to use map tile selection.'
+      );
+      return;
+    }
+    const tile = state.boundaryTiles.get(id) || state.tiles.get(id) || state.selection.get(id);
     if (!tile) return;
     if (state.selection.has(id)) {
       state.selection.delete(id);
@@ -199,6 +220,56 @@
     state.selection.clear();
     renderSelection();
     updateStats();
+  }
+
+  async function loadBoundaryFile(event) {
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    try {
+      if (file.size > 20 * 1024 * 1024) {
+        throw new Error('GeoJSON boundary files must be 20 MB or smaller.');
+      }
+      const geojson = JSON.parse(await file.text());
+      const data = await api('/api/tiles/from-boundary', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ level: state.level, geojson }),
+      });
+      state.boundaryGeoJSON = geojson;
+      state.boundaryTiles = new Map(data.tiles.map((tile) => [tile.id, tile]));
+      state.selection = new Map(state.boundaryTiles);
+      state.auto = false;
+      el('level-select').value = String(state.level);
+      el('level-hint').textContent =
+        `Manual granularity: ${levelName(state.level)}. Change it to fit the boundary within the tile limit.`;
+      uploadedBoundaryLayer.clearLayers();
+      uploadedBoundaryLayer.addData(data.boundary);
+      const status = el('boundary-status');
+      status.hidden = false;
+      status.textContent =
+        `Boundary loaded: ${data.area_km2.toFixed(2)} km² across ${data.count} tile(s), clipped to Dutch land.`;
+      map.fitBounds(uploadedBoundaryLayer.getBounds(), { padding: [20, 20], maxZoom: 14 });
+      await refreshTiles();
+      renderSelection();
+      updateStats();
+      clearGridMessage();
+    } catch (error) {
+      showGridMessage(`Could not load boundary: ${error.message}`);
+    } finally {
+      event.target.value = '';
+    }
+  }
+
+  function clearBoundary() {
+    state.boundaryGeoJSON = null;
+    state.boundaryTiles.clear();
+    state.selection.clear();
+    uploadedBoundaryLayer.clearLayers();
+    el('boundary-status').hidden = true;
+    el('boundary-status').textContent = '';
+    renderSelection();
+    updateStats();
+    clearGridMessage();
   }
 
   function showProgress(percent, message) {
@@ -273,6 +344,36 @@
     if (level === state.level) return;
     const previousLevel = state.level;
     const previousSelection = new Map(state.selection);
+    if (state.boundaryGeoJSON) {
+      const previousBoundaryTiles = new Map(state.boundaryTiles);
+      try {
+        const data = await api('/api/tiles/from-boundary', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ level, geojson: state.boundaryGeoJSON }),
+        });
+        state.level = level;
+        state.boundaryTiles = new Map(data.tiles.map((tile) => [tile.id, tile]));
+        state.selection = new Map(state.boundaryTiles);
+        const visible = await refreshTiles();
+        if (!visible) throw new Error('Tiles at this granularity could not be displayed.');
+        el('boundary-status').textContent =
+          `Boundary loaded: ${data.area_km2.toFixed(2)} km\u00b2 across ${data.count} tile(s), clipped to Dutch land.`;
+        renderSelection();
+        updateStats();
+        clearGridMessage();
+      } catch (error) {
+        state.level = previousLevel;
+        state.selection = previousSelection;
+        state.boundaryTiles = previousBoundaryTiles;
+        el('level-select').value = state.auto ? 'auto' : String(previousLevel);
+        renderSelection();
+        updateStats();
+        await refreshTiles();
+        showGridMessage(`Boundary selection kept at ${levelName(previousLevel)}: ${error.message}`);
+      }
+      return;
+    }
     const ids = [...state.selection.keys()];
     if (ids.length) {
       try {
@@ -305,7 +406,7 @@
       el('level-select').value = state.auto ? 'auto' : String(previousLevel);
       await refreshTiles();
       el('level-hint').textContent = state.auto
-        ? 'Auto follows the map zoom. Click tiles to select them.'
+        ? 'Auto follows the map zoom. Click tiles or upload a GeoJSON boundary.'
         : `Manual granularity: ${levelName(previousLevel)}. Panning and zooming keep this level.`;
       showGridMessage(
         `${levelName(level)} tiles cannot be displayed at this map scale; ` +
@@ -398,6 +499,7 @@
         body: JSON.stringify({
           source,
           tiles: [...state.selection.keys()],
+          ...(state.boundaryGeoJSON ? { boundary_geojson: state.boundaryGeoJSON } : {}),
           crs: state.config.output_crs,
         }),
       });
@@ -415,7 +517,7 @@
       const value = event.target.value;
       if (value === 'auto') {
         state.auto = true;
-        el('level-hint').textContent = 'Auto follows the map zoom. Click tiles to select them.';
+        el('level-hint').textContent = 'Auto follows the map zoom. Click tiles or upload a GeoJSON boundary.';
         await changeLevel(autoLevelForZoom(map.getZoom()));
       } else {
         state.auto = false;
@@ -426,6 +528,8 @@
       }
     });
     el('clear-btn').addEventListener('click', clearSelection);
+    el('boundary-file').addEventListener('change', loadBoundaryFile);
+    el('clear-boundary').addEventListener('click', clearBoundary);
     el('download-gba').addEventListener('click', () => startDownload('gba'));
     el('download-3dbag').addEventListener('click', () => startDownload('3dbag'));
     el('download-both').addEventListener('click', () => startDownload('both'));

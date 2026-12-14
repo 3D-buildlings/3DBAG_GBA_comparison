@@ -189,4 +189,9 @@ def fetch(tiles, progress=None) -> tuple[gpd.GeoDataFrame, dict]:
     stats["duplicates_removed"] = before - len(combined)
     combined = gpd.GeoDataFrame(combined, geometry="geometry", crs=config.WORK_CRS)
     stats["features_kept"] = len(combined)
+    if len(combined) > config.MAX_FEATURES_PER_SOURCE:
+        raise SourceError(
+            f"3DBAG returned {len(combined)} buildings, above the "
+            f"{config.MAX_FEATURES_PER_SOURCE} limit. Select a smaller area."
+        )
     return combined, stats

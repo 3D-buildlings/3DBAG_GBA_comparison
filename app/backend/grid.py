@@ -17,8 +17,8 @@ from typing import NamedTuple
 
 import geopandas as gpd
 import shapely
-from pyproj import Transformer
-from shapely.geometry import mapping
+from pyproj import CRS, Transformer
+from shapely.geometry import mapping, shape
 from shapely.ops import transform as shapely_transform
 from shapely.prepared import prep
 
@@ -124,7 +124,9 @@ def _tile_id(level: int, ix: int, iy: int) -> str:
 
 
 @lru_cache(maxsize=20000)
-def _make_tile(level: int, ix: int, iy: int) -> Tile | None:
+def _make_tile(
+    level: int, ix: int, iy: int, include_slivers: bool = False
+) -> Tile | None:
     _load_boundary()
     size = config.level_size(level)
     x0 = float(ix) * size
@@ -138,7 +140,10 @@ def _make_tile(level: int, ix: int, iy: int) -> Tile | None:
         geom = _polygonal(cell.intersection(_boundary_rd))
         if geom is None:
             return None
-        if geom.area < cell.area * config.MIN_TILE_LAND_FRACTION:
+        if (
+            not include_slivers
+            and geom.area < cell.area * config.MIN_TILE_LAND_FRACTION
+        ):
             return None
     return Tile(
         id=_tile_id(level, ix, iy),
@@ -150,17 +155,17 @@ def _make_tile(level: int, ix: int, iy: int) -> Tile | None:
     )
 
 
-def tile_from_id(tile_id: str) -> Tile | None:
+def tile_from_id(tile_id: str, include_slivers: bool = False) -> Tile | None:
     match = TILE_ID_RE.match(str(tile_id).strip())
     if not match:
         return None
     level, ix, iy = (int(value) for value in match.groups())
     if level not in {item["level"] for item in config.TILE_LEVELS}:
         return None
-    return _make_tile(level, ix, iy)
+    return _make_tile(level, ix, iy, include_slivers)
 
 
-def tile_extent(level: int, bounds_rd) -> list[Tile]:
+def tile_extent(level: int, bounds_rd, include_slivers: bool = False) -> list[Tile]:
     """Build every existing tile of ``level`` intersecting an RD bbox."""
     x0, y0, x1, y1 = bounds_rd
     nl_x0, nl_y0, nl_x1, nl_y1 = boundary_rd().bounds
@@ -184,7 +189,7 @@ def tile_extent(level: int, bounds_rd) -> list[Tile]:
     tiles = []
     for ix in range(ix0, ix1 + 1):
         for iy in range(iy0, iy1 + 1):
-            tile = _make_tile(level, ix, iy)
+            tile = _make_tile(level, ix, iy, include_slivers)
             if tile is not None:
                 tiles.append(tile)
     return tiles
@@ -202,9 +207,9 @@ def tiles_in_bbox(level: int, bbox_wgs84) -> list[Tile]:
     return tiles
 
 
-def tiles_intersecting(level: int, geom) -> list[Tile]:
+def tiles_intersecting(level: int, geom, include_slivers: bool = False) -> list[Tile]:
     x0, y0, x1, y1 = geom.bounds
-    tiles = tile_extent(level, (x0, y0, x1, y1))
+    tiles = tile_extent(level, (x0, y0, x1, y1), include_slivers)
     # ``touches`` excludes neighbours that only share an edge, so retargeting a
     # selection to a coarser level does not pick up the tiles above/below it.
     return [
@@ -212,6 +217,134 @@ def tiles_intersecting(level: int, geom) -> list[Tile]:
         for tile in tiles
         if tile.geometry.intersects(geom) and not tile.geometry.touches(geom)
     ]
+
+
+def _input_crs(geojson: dict) -> CRS:
+    """Return the GeoJSON CRS, defaulting to RFC 7946 longitude/latitude."""
+    value = geojson.get("crs")
+    if value is None:
+        return CRS.from_user_input(config.WGS84)
+    if isinstance(value, str):
+        name = value
+    elif isinstance(value, dict):
+        properties = value.get("properties") or {}
+        name = properties.get("name") or properties.get("href")
+    else:
+        name = None
+    if not name:
+        raise GridError("The GeoJSON has an unrecognized CRS. Use WGS84 or EPSG:28992.")
+    try:
+        return CRS.from_user_input(name)
+    except Exception as exc:
+        raise GridError(f"The GeoJSON CRS could not be read: {name}") from exc
+
+
+def boundary_geometry(geojson: dict):
+    """Parse a GeoJSON polygon and clip it to Dutch land in RD New."""
+    if not isinstance(geojson, dict):
+        raise GridError("Upload a GeoJSON object containing a Polygon or MultiPolygon.")
+
+    kind = geojson.get("type")
+    if kind == "FeatureCollection":
+        items = geojson.get("features") or []
+    elif kind == "Feature":
+        items = [geojson]
+    elif kind in ("Polygon", "MultiPolygon", "GeometryCollection"):
+        items = [{"geometry": geojson}]
+    else:
+        raise GridError("GeoJSON must be a Polygon, MultiPolygon, Feature, or FeatureCollection.")
+
+    geometries = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        raw_geometry = (
+            item.get("geometry")
+            if item.get("type") == "Feature"
+            else item.get("geometry", item)
+        )
+        if not isinstance(raw_geometry, dict):
+            continue
+        try:
+            geometry = _polygonal(shapely.force_2d(shape(raw_geometry)))
+        except Exception:
+            continue
+        if geometry is not None:
+            geometries.append(geometry)
+    if not geometries:
+        raise GridError("The GeoJSON contains no valid polygon geometry.")
+
+    geometry = _polygonal(shapely.union_all(geometries))
+    try:
+        transformer = Transformer.from_crs(
+            _input_crs(geojson), config.WORK_CRS, always_xy=True
+        )
+        geometry = _polygonal(
+            shapely_transform(transformer.transform, geometry)
+        )
+    except GridError:
+        raise
+    except Exception as exc:
+        raise GridError(f"The boundary could not be transformed to {config.WORK_CRS}.") from exc
+    if geometry is None:
+        raise GridError("The GeoJSON boundary is empty after coordinate conversion.")
+
+    geometry = _polygonal(geometry.intersection(boundary_rd()))
+    if geometry is None:
+        raise GridError("The GeoJSON boundary does not overlap Netherlands land.")
+    return geometry
+
+
+def geometry_feature(geometry, name: str = "Uploaded boundary") -> dict:
+    """Return a simplified WGS84 GeoJSON feature for map display."""
+    display = _polygonal(geometry.simplify(5.0, preserve_topology=True))
+    if display is None:
+        display = geometry
+    return {
+        "type": "Feature",
+        "properties": {
+            "name": name,
+            "area_km2": round(geometry.area / 1_000_000.0, 3),
+        },
+        "geometry": mapping(shapely_transform(_TO_WGS84.transform, display)),
+    }
+
+
+def tiles_for_boundary(level: int, geojson: dict) -> tuple[list[Tile], object]:
+    """Split a user boundary into grid tiles clipped to the boundary."""
+    boundary = boundary_geometry(geojson)
+    tiles = tile_extent(level, boundary.bounds, include_slivers=True)
+    clipped = []
+    for tile in tiles:
+        if not tile.geometry.intersects(boundary):
+            continue
+        geometry = _polygonal(tile.geometry.intersection(boundary))
+        if geometry is None:
+            continue
+        clipped.append(
+            tile._replace(
+                geometry=geometry,
+                area_km2=round(geometry.area / 1_000_000.0, 4),
+            )
+        )
+    return clipped, boundary
+
+
+def clip_tiles_to_boundary(tiles: list[Tile], geojson: dict) -> list[Tile]:
+    """Clip selected grid tiles to an uploaded GeoJSON boundary."""
+    boundary = boundary_geometry(geojson)
+    clipped = []
+    for tile in tiles:
+        geometry = _polygonal(tile.geometry.intersection(boundary))
+        if geometry is None:
+            continue
+        clipped.append(
+            tile._replace(
+                geometry=geometry,
+                area_km2=round(geometry.area / 1_000_000.0, 4),
+            )
+        )
+    return clipped
 
 
 def _tile_at_point(level: int, point) -> Tile | None:
