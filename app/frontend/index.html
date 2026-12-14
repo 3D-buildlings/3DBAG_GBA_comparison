@@ -19,7 +19,16 @@
         <span>Grid granularity</span>
         <select id="level-select" aria-label="Grid granularity"></select>
       </label>
-      <p class="hint" id="level-hint">Auto follows the map zoom. Click tiles to select them.</p>
+      <p class="hint" id="level-hint">Auto follows the map zoom. Click tiles or upload a GeoJSON boundary.</p>
+      <label class="field boundary-field">
+        <span>Or select an area from a GeoJSON boundary</span>
+        <input id="boundary-file" type="file" accept=".geojson,.json,application/geo+json,application/json" />
+      </label>
+      <p class="hint">Polygon or MultiPolygon GeoJSON. Coordinates default to WGS84; an EPSG CRS in the GeoJSON is also read. Downloaded buildings intersecting the boundary are included.</p>
+      <p class="hint" id="boundary-status" hidden></p>
+      <div class="actions boundary-actions">
+        <button id="clear-boundary" class="secondary" type="button" disabled>Clear boundary</button>
+      </div>
       <p class="hint" id="grid-info"></p>
       <p class="status error warn" id="grid-error" hidden></p>
 
@@ -62,7 +71,7 @@
       <p class="hint">
         GBA data: CC BY-NC 4.0, GlobalBuildingAtlas (TUM).
         3DBAG data: CC BY 4.0, TU Delft / 3DGI.
-        Boundary: PDOK / Kadaster.
+        Netherlands land clipping: PDOK / Kadaster.
       </p>
     </section>
   </aside>

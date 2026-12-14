@@ -42,10 +42,13 @@ MIN_TILE_LAND_FRACTION = 0.01
 MAX_GRID_CANDIDATES = 12000
 MAX_TILES_IN_RESPONSE = 3000
 
-# Selection / download limits (small and medium areas only).
-MAX_TILES_PER_DOWNLOAD = 30
-MAX_SELECTED_AREA_KM2 = 64.0
-MAX_FEATURES_PER_SOURCE = 120000
+# Selection / download limits.  The area cap matches 100 coarsest-grid tiles;
+# the tile and feature caps still bound each request.
+MAX_TILES_PER_DOWNLOAD = 100
+MAX_SELECTED_AREA_KM2 = (
+    MAX_TILES_PER_DOWNLOAD * TILE_LEVELS[0]["size_m"] ** 2 / 1_000_000.0
+)
+MAX_FEATURES_PER_SOURCE = 500000
 
 # HTTP behaviour.
 HTTP_TIMEOUT_S = 180
